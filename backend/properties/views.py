@@ -4,6 +4,7 @@ from decimal import Decimal
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.db import IntegrityError
 from django.db.models import Q
 from django.utils import timezone
 from dotenv import load_dotenv
@@ -800,6 +801,35 @@ class ShortlistViewSet(viewsets.ModelViewSet):
             return qs
         return qs.filter(user=user)
 
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        prop = serializer.validated_data["property"]
+        notes = serializer.validated_data.get("notes", "")
+
+        existing = ShortlistItem.objects.filter(user=request.user, property=prop).first()
+        if existing:
+            if notes and not existing.notes:
+                existing.notes = notes
+                existing.save(update_fields=["notes"])
+            out = self.get_serializer(existing, context={"request": request})
+            return Response(out.data, status=status.HTTP_200_OK)
+
+        try:
+            item = serializer.save(user=request.user)
+        except IntegrityError:
+            existing = ShortlistItem.objects.filter(user=request.user, property=prop).first()
+            if existing:
+                out = self.get_serializer(existing, context={"request": request})
+                return Response(out.data, status=status.HTTP_200_OK)
+            return Response(
+                {"detail": "This property is already in your shortlist."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        out = self.get_serializer(item, context={"request": request})
+        return Response(out.data, status=status.HTTP_201_CREATED)
+
     def perform_create(self, serializer):
         serializer.save(user=self.request.user)
 
@@ -816,6 +846,55 @@ class ViewingRequestViewSet(viewsets.ModelViewSet):
         if user.is_staff or getattr(user, "role", None) == User.Role.ADMIN:
             return qs
         return qs.filter(Q(house_hunter=user) | Q(property__landlord=user))
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        prop = serializer.validated_data["property"]
+
+        active_viewing = ViewingRequest.objects.filter(
+            house_hunter=request.user,
+            property=prop,
+            status__in=[
+                ViewingRequest.Status.PENDING,
+                ViewingRequest.Status.CONFIRMED,
+            ],
+        ).first()
+        if active_viewing:
+            return Response(
+                {
+                    "detail": (
+                        f"You already have an active viewing request ({active_viewing.get_status_display()}) "
+                        f"for '{prop.title}'."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            viewing = serializer.save(house_hunter=request.user)
+        except IntegrityError:
+            return Response(
+                {
+                    "detail": (
+                        f"You already have a viewing request for '{prop.title}'."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        Notification.objects.create(
+            recipient=viewing.property.landlord,
+            notification_type=Notification.NotificationType.VIEWING_REQUESTED,
+            title="New Property Viewing Request",
+            message=(
+                f"{request.user.get_full_name() or request.user.username} "
+                f"requested a viewing for '{viewing.property.title}' on {viewing.preferred_date}."
+            ),
+            viewing=viewing,
+        )
+        out = self.get_serializer(viewing, context={"request": request})
+        return Response(out.data, status=status.HTTP_201_CREATED)
 
     def perform_create(self, serializer):
         viewing = serializer.save(house_hunter=self.request.user)
@@ -869,6 +948,56 @@ class RentalApplicationViewSet(viewsets.ModelViewSet):
         if user.is_staff or getattr(user, "role", None) == User.Role.ADMIN:
             return qs
         return qs.filter(Q(applicant=user) | Q(property__landlord=user))
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        prop = serializer.validated_data["property"]
+
+        existing_app = RentalApplication.objects.filter(
+            applicant=request.user,
+            property=prop,
+        ).exclude(status=RentalApplication.Status.REJECTED).first()
+        if existing_app:
+            return Response(
+                {
+                    "detail": (
+                        f"You already have a rental application ({existing_app.get_status_display()}) "
+                        f"for '{prop.title}'."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            application = serializer.save(
+                applicant=request.user,
+                agreed_rent=serializer.validated_data.get("agreed_rent") or prop.monthly_rent,
+                agreed_deposit=serializer.validated_data.get("agreed_deposit")
+                or getattr(prop, "deposit_amount", Decimal("0.00")),
+            )
+        except IntegrityError:
+            return Response(
+                {
+                    "detail": (
+                        f"You have already submitted a rental application for '{prop.title}'."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        Notification.objects.create(
+            recipient=prop.landlord,
+            notification_type=Notification.NotificationType.APPLICATION_SUBMITTED,
+            title="New Rental Application",
+            message=(
+                f"{request.user.get_full_name() or request.user.username} "
+                f"submitted an application for '{prop.title}'."
+            ),
+            application=application,
+        )
+        out = self.get_serializer(application, context={"request": request})
+        return Response(out.data, status=status.HTTP_201_CREATED)
 
     def perform_create(self, serializer):
         prop = serializer.validated_data["property"]

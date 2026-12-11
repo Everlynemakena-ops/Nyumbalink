@@ -43,7 +43,7 @@ class UserSerializer(serializers.ModelSerializer):
         return name or obj.username
 
     def get_verification_status(self, obj):
-        submission = getattr(obj, "verification_submission", None)
+        submission = VerificationSubmission.objects.filter(user=obj).first()
         if submission:
             return submission.status
         if obj.is_verified or obj.is_staff or obj.role == User.Role.ADMIN:
