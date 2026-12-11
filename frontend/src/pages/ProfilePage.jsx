@@ -17,7 +17,9 @@ function MyInquiries() {
   }, []);
 
   if (loading) return <p className="muted">Loading…</p>;
-  if (!inquiries.length) return <p className="muted">You haven't contacted any agents yet.</p>;
+  if (!inquiries.length) {
+    return <p className="muted">You haven&apos;t contacted any agents yet.</p>;
+  }
 
   return (
     <div className="inquiry-list">
@@ -61,16 +63,36 @@ export default function ProfilePage() {
 
   if (loading || !user) return null;
 
+  const isLandlordOrAgent = user.role === "landlord" || user.role === "agent";
+
   return (
     <div className="portal-dashboard">
-      <div className="portal-dashboard__head">
-        <h1>My profile</h1>
+      <div className="portal-dashboard__head d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <div>
+          <h1 className="mb-1">My profile</h1>
+          <p className="muted mb-0">
+            Manage your SMS &amp; WhatsApp alert preferences, account details, and{" "}
+            {isLandlordOrAgent ? "verification status." : "inquiries."}
+          </p>
+        </div>
+        <div className="d-flex gap-2">
+          {user.role === "house_hunter" && (
+            <Link to="/hunter-activity" className="btn btn-outline-secondary btn-sm">
+              My Viewings &amp; Applications
+            </Link>
+          )}
+          {isLandlordOrAgent && (
+            <Link to="/agent-portal" className="btn btn-outline-secondary btn-sm">
+              Landlord / Agent Portal
+            </Link>
+          )}
+        </div>
       </div>
 
       <h2 className="portal-section-title">My inquiries</h2>
       <MyInquiries />
 
-      <h2 className="portal-section-title">Account settings</h2>
+      <h2 className="portal-section-title">Account &amp; alert settings</h2>
       <AccountSettings />
     </div>
   );

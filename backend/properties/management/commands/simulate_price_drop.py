@@ -22,8 +22,8 @@ class Command(BaseCommand):
 
         if prop.price < old_price:
             self.stdout.write(self.style.SUCCESS(
-                f"Price dropped: {prop.title} ₹{old_price:,.0f} → ₹{prop.price:,.0f}. "
+                f"Price dropped: {prop.title} KSh{old_price:,.0f} → KSh{prop.price:,.0f}. "
                 f"Notified any active watchers (see logs for SMS status)."
             ))
         else:
-            self.stdout.write(f"Price updated: {prop.title} ₹{old_price:,.0f} → ₹{prop.price:,.0f} (not a drop, no SMS sent).")
+            self.stdout.write(f"Price updated: {prop.title} KSh{old_price:,.0f} → KSh{prop.price:,.0f} (not a drop, no SMS sent).")

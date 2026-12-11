@@ -1,31 +1,84 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
-from .auth_views import AgentProfileView, ChangePasswordView, LoginView, MeView, RegisterView
 from .views import (
-    AmenityViewSet,
-    InquiryViewSet,
-    PriceAlertViewSet,
-    PriceWatchViewSet,
+    AdminVerificationSubmissionListView,
+    AdminVerificationSubmissionReviewView,
+    CurrentUserView,
+    LandlordDashboardView,
+    LandlordListingDetailView,
+    ListingFeePaymentStatusView,
+    ListingFeeStkCallbackView,
+    LocationViewSet,
+    LoginView,
+    LogoutView,
+    MoveInChecklistViewSet,
+    NyumbaLinkChatView,
     PropertyViewSet,
-    ReviewViewSet,
-    SavedPropertyViewSet,
+    RegisterView,
+    RentalApplicationViewSet,
+    ShortlistViewSet,
+    UserPreferenceView,
+    VerificationSubmissionView,
+    ViewingRequestViewSet,
 )
 
 router = DefaultRouter()
-router.register("properties", PropertyViewSet, basename="property")
-router.register("amenities", AmenityViewSet, basename="amenity")
-router.register("saved-properties", SavedPropertyViewSet, basename="saved-property")
-router.register("price-alerts", PriceAlertViewSet, basename="price-alert")
-router.register("price-watches", PriceWatchViewSet, basename="price-watch")
-router.register("inquiries", InquiryViewSet, basename="inquiry")
-router.register("reviews", ReviewViewSet, basename="review")
+router.register(r"locations", LocationViewSet, basename="location")
+router.register(r"properties", PropertyViewSet, basename="property")
+router.register(r"shortlist", ShortlistViewSet, basename="shortlist")
+router.register(r"viewings", ViewingRequestViewSet, basename="viewing")
+router.register(r"applications", RentalApplicationViewSet, basename="application")
+router.register(
+    r"move-in-checklists", MoveInChecklistViewSet, basename="move-in-checklist"
+)
 
 urlpatterns = [
-    path("auth/register/", RegisterView.as_view(), name="register"),
-    path("auth/login/", LoginView.as_view(), name="login"),
-    path("auth/me/", MeView.as_view(), name="me"),
-    path("auth/change-password/", ChangePasswordView.as_view(), name="change-password"),
-    path("agent/profile/", AgentProfileView.as_view(), name="agent-profile"),
+    path("chat/", NyumbaLinkChatView.as_view(), name="nyumbalink-chat"),
+    path("auth/register/", RegisterView.as_view(), name="auth-register"),
+    path("auth/login/", LoginView.as_view(), name="auth-login"),
+    path("auth/logout/", LogoutView.as_view(), name="auth-logout"),
+    path("auth/me/", CurrentUserView.as_view(), name="auth-me"),
+    path(
+        "landlord/dashboard/",
+        LandlordDashboardView.as_view(),
+        name="landlord-dashboard",
+    ),
+    path(
+        "landlord/listings/<uuid:pk>/",
+        LandlordListingDetailView.as_view(),
+        name="landlord-listing-detail",
+    ),
+    path(
+        "verification/",
+        VerificationSubmissionView.as_view(),
+        name="verification-submission",
+    ),
+    path(
+        "verification/submissions/",
+        AdminVerificationSubmissionListView.as_view(),
+        name="admin-verification-submissions",
+    ),
+    path(
+        "verification/submissions/<uuid:pk>/review/",
+        AdminVerificationSubmissionReviewView.as_view(),
+        name="admin-verification-review",
+    ),
+    path("preferences/", UserPreferenceView.as_view(), name="user-preferences"),
+    path(
+        "payments/listing-fee/stk-callback/",
+        ListingFeeStkCallbackView.as_view(),
+        name="listing-fee-stk-callback",
+    ),
+    path(
+        "payments/listing-fee/status/<str:checkout_request_id>/",
+        ListingFeePaymentStatusView.as_view(),
+        name="listing-fee-payment-status",
+    ),
+    path(
+        "mpesa/listing-fee/status/<str:checkout_request_id>/",
+        ListingFeePaymentStatusView.as_view(),
+        name="mpesa-listing-fee-status",
+    ),
     path("", include(router.urls)),
 ]

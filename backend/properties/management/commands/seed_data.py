@@ -5,10 +5,29 @@ from django.core.management.base import BaseCommand
 from properties.models import Amenity, Property, PropertyImage
 
 CITIES = [
-    ("Durgapur", 23.5204, 87.3119),
-    ("Kolkata", 22.5726, 88.3639),
-    ("Bengaluru", 12.9716, 77.5946),
-    ("Pune", 18.5204, 73.8567),
+    ("Nairobi", -1.2864, 36.8172),
+    ("Mombasa", -4.0500, 39.6667),
+    ("Nakuru", -0.2833, 36.0667),
+    ("Kisumu", -0.1000, 34.7500),
+    ("Meru", 0.0500, 37.6500),
+]
+
+CITY_POSTAL_CODES = {
+    "Nairobi": "00100",
+    "Mombasa": "80100",
+    "Nakuru": "20100",
+    "Kisumu": "40100",
+    "Meru": "60200",
+}
+
+KENYAN_STREETS = [
+    "Kenyatta Avenue",
+    "Moi Avenue",
+    "Ngong Road",
+    "Waiyaki Way",
+    "Kimathi Street",
+    "Oginga Odinga Street",
+    "Nyerere Avenue",
 ]
 
 SAMPLE_IMAGES = [
@@ -19,16 +38,16 @@ SAMPLE_IMAGES = [
 ]
 
 AMENITY_NAMES = {
-    "school": ["Greenwood Public School", "St. Xavier's School", "Sunrise Academy"],
-    "hospital": ["City Care Hospital", "Apollo Clinic", "Lifeline Medical Center"],
-    "park": ["Central Park", "Riverside Gardens", "Community Green"],
-    "shopping": ["Metro Mall", "Highstreet Plaza", "City Bazaar"],
-    "transit": ["Metro Station", "Central Bus Depot"],
+    "school": ["Brookhouse Academy", "St. Mary's School", "Sunrise Preparatory"],
+    "hospital": ["Aga Khan Hospital", "Nairobi West Medical Center", "Mediheal Clinic"],
+    "park": ["Uhuru Gardens", "Uhuru Park", "Riverside Green"],
+    "shopping": ["Sarit Centre", "Naivas Mall", "City Plaza"],
+    "transit": ["Central Bus Terminus", "SGR & Commuter Station"],
 }
 
 
 class Command(BaseCommand):
-    help = "Seed the database with demo properties, amenities, and photos."
+    help = "Seed the database with demo Kenyan properties, amenities, and photos."
 
     def add_arguments(self, parser):
         parser.add_argument("--count", type=int, default=24, help="Number of properties to create")
@@ -63,15 +82,17 @@ class Command(BaseCommand):
             property_type = random.choice(property_types)
             bedrooms = random.randint(1, 5)
             size = random.randint(500, 4500)
-            base_price = size * random.randint(80, 250)
+
             if listing_type == "rent":
-                base_price = base_price // 40
+                base_price = random.randint(18, 180) * 1000  # KES 18,000 - 180,000/mo
+            else:
+                base_price = random.randint(45, 450) * 100000  # KES 4.5M - 45M
 
             prop = Property.objects.create(
-                title=f"{bedrooms}BHK {property_type.title()} in {city_name} #{i + 1}",
+                title=f"{bedrooms} Bedroom {property_type.title()} in {city_name} #{i + 1}",
                 description=(
                     f"A well-maintained {property_type} located in a prime area of {city_name}, "
-                    f"close to schools, hospitals, and parks. Ideal for families and professionals."
+                    f"close to schools, hospitals, and shopping centers. Ideal for families and professionals."
                 ),
                 listing_type=listing_type,
                 property_type=property_type,
@@ -79,15 +100,15 @@ class Command(BaseCommand):
                 size_sqft=size,
                 bedrooms=bedrooms,
                 bathrooms=max(1, bedrooms - 1),
-                address=f"{random.randint(1, 500)} Main Street",
+                address=f"Plot {random.randint(1, 500)}, {random.choice(KENYAN_STREETS)}",
                 city=city_name,
                 state="",
-                zip_code=str(random.randint(100000, 999999)),
-                latitude=lat + random.uniform(-0.05, 0.05),
-                longitude=lng + random.uniform(-0.05, 0.05),
-                contact_name="Agent " + random.choice(["Rahul", "Priya", "Sam", "Anita"]),
-                contact_phone="+91 90000 00000",
-                contact_email="agent@example.com",
+                zip_code=CITY_POSTAL_CODES[city_name],
+                latitude=lat + random.uniform(-0.04, 0.04),
+                longitude=lng + random.uniform(-0.04, 0.04),
+                contact_name="Agent " + random.choice(["Wanjiku", "Kamau", "Otieno", "Mutua", "Chebet"]),
+                contact_phone="+254 700 000000",
+                contact_email="agent@nyumbalink.co.ke",
             )
 
             for order, url in enumerate(random.sample(SAMPLE_IMAGES, 2)):
@@ -100,4 +121,4 @@ class Command(BaseCommand):
             nearby = [a for a in amenities if a.name.endswith(f"({city_name})")]
             prop.nearby_amenities.set(random.sample(nearby, min(4, len(nearby))))
 
-        self.stdout.write(self.style.SUCCESS("Seed data created successfully."))
+        self.stdout.write(self.style.SUCCESS("Kenyan seed data created successfully."))

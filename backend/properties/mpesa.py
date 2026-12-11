@@ -1,0 +1,301 @@
+import base64
+import logging
+import os
+import uuid
+from datetime import datetime
+
+import requests
+from django.core.cache import cache
+from django.db import transaction
+from django.utils import timezone
+from rest_framework import permissions, status
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.response import Response
+
+from .models import ListingPayment, Property, User
+
+logger = logging.getLogger(__name__)
+
+STK_CACHE_PREFIX = "nyumbalink_stk_"
+STK_CACHE_TTL = 60 * 30  # 30 minutes
+
+
+def _format_mpesa_phone(phone_number):
+    digits = "".join(ch for ch in (phone_number or "") if ch.isdigit())
+    if not digits:
+        return None
+    if digits.startswith("254") and len(digits) == 12:
+        return digits
+    if digits.startswith("0") and len(digits) == 10:
+        return f"254{digits[1:]}"
+    if len(digits) == 9:
+        return f"254{digits}"
+    return None
+
+
+def _mpesa_base_url():
+    env = (os.getenv("MPESA_ENV") or "sandbox").strip().lower()
+    if env in ("production", "prod", "live"):
+        return "https://api.safaricom.co.ke"
+    return "https://sandbox.safaricom.co.ke"
+
+
+def _get_mpesa_access_token():
+    consumer_key = (os.getenv("MPESA_CONSUMER_KEY") or "").strip()
+    consumer_secret = (os.getenv("MPESA_CONSUMER_SECRET") or "").strip()
+    if not consumer_key or not consumer_secret:
+        return None, "MPESA_CONSUMER_KEY or MPESA_CONSUMER_SECRET is not configured."
+
+    token_cache_key = "nyumbalink_mpesa_oauth_token"
+    cached_token = cache.get(token_cache_key)
+    if cached_token:
+        return cached_token, None
+
+    url = f"{_mpesa_base_url()}/oauth/v1/generate?grant_type=client_credentials"
+    try:
+        resp = requests.get(
+            url,
+            auth=(consumer_key, consumer_secret),
+            timeout=15,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        token = payload.get("access_token")
+        if not token:
+            return None, "Daraja OAuth response did not include access_token."
+        expires_in = int(payload.get("expires_in") or 3500)
+        cache.set(token_cache_key, token, timeout=max(60, expires_in - 60))
+        return token, None
+    except Exception as exc:
+        logger.error("Failed to fetch M-Pesa OAuth token: %s", exc)
+        return None, f"Unable to authenticate with M-Pesa: {exc}"
+
+
+def initiate_stk_push(
+    phone_number,
+    amount,
+    account_reference="NyumbaLink",
+    transaction_desc="NyumbaLink Payment",
+    meta=None,
+):
+    """
+    Initiate an M-Pesa STK Push and store transaction metadata in cache
+    for callback settlement and frontend status polling.
+    """
+    formatted_phone = _format_mpesa_phone(phone_number)
+    if not formatted_phone:
+        return {
+            "ok": False,
+            "detail": "Enter a valid Kenyan phone number (e.g. 07XXXXXXXX or 2547XXXXXXXX).",
+        }
+
+    try:
+        numeric_amount = int(round(float(amount)))
+    except (TypeError, ValueError):
+        return {"ok": False, "detail": "Invalid payment amount."}
+
+    if numeric_amount < 1:
+        return {"ok": False, "detail": "Payment amount must be at least KES 1."}
+
+    shortcode = (os.getenv("MPESA_SHORTCODE") or "").strip()
+    passkey = (os.getenv("MPESA_PASSKEY") or "").strip()
+    callback_url = (os.getenv("MPESA_CALLBACK_URL") or "").strip()
+
+    # Local dev / unconfigured Daraja fallback so workflows can still be tested cleanly
+    if not shortcode or not passkey or not callback_url:
+        checkout_id = f"ws_CO_{uuid.uuid4().hex[:16]}"
+        merchant_id = f"mr_{uuid.uuid4().hex[:12]}"
+        record = {
+            "status": "pending",
+            "checkout_request_id": checkout_id,
+            "merchant_request_id": merchant_id,
+            "phone_number": formatted_phone,
+            "amount": numeric_amount,
+            "account_reference": account_reference,
+            "meta": meta or {},
+            "simulated": True,
+            "result_desc": "STK push simulated (Daraja credentials/callback URL not set).",
+            "mpesa_receipt_number": "",
+        }
+        cache.set(f"{STK_CACHE_PREFIX}{checkout_id}", record, timeout=STK_CACHE_TTL)
+        return {"ok": True, "data": record}
+
+    token, auth_err = _get_mpesa_access_token()
+    if auth_err:
+        return {"ok": False, "detail": auth_err}
+
+    timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    password = base64.b64encode(f"{shortcode}{passkey}{timestamp}".encode()).decode()
+    stk_url = f"{_mpesa_base_url()}/mpesa/stkpush/v1/processrequest"
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    body = {
+        "BusinessShortCode": shortcode,
+        "Password": password,
+        "Timestamp": timestamp,
+        "TransactionType": (os.getenv("MPESA_TRANSACTION_TYPE") or "CustomerPayBillOnline").strip(),
+        "Amount": numeric_amount,
+        "PartyA": formatted_phone,
+        "PartyB": shortcode,
+        "PhoneNumber": formatted_phone,
+        "CallBackURL": callback_url,
+        "AccountReference": str(account_reference)[:12] or "NyumbaLink",
+        "TransactionDesc": str(transaction_desc)[:13] or "NyumbaLink",
+    }
+
+    try:
+        resp = requests.post(stk_url, json=body, headers=headers, timeout=20)
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as exc:
+        logger.error("M-Pesa STK push request failed: %s", exc)
+        return {"ok": False, "detail": f"Failed to send STK prompt: {exc}"}
+
+    if str(data.get("ResponseCode")) != "0":
+        return {
+            "ok": False,
+            "detail": data.get("ResponseDescription")
+            or data.get("errorMessage")
+            or "M-Pesa rejected the STK push request.",
+        }
+
+    checkout_id = data.get("CheckoutRequestID") or f"ws_CO_{uuid.uuid4().hex[:16]}"
+    merchant_id = data.get("MerchantRequestID") or ""
+    record = {
+        "status": "pending",
+        "checkout_request_id": checkout_id,
+        "merchant_request_id": merchant_id,
+        "phone_number": formatted_phone,
+        "amount": numeric_amount,
+        "account_reference": account_reference,
+        "meta": meta or {},
+        "result_desc": data.get("CustomerMessage") or "Prompt sent to phone.",
+        "mpesa_receipt_number": "",
+    }
+    cache.set(f"{STK_CACHE_PREFIX}{checkout_id}", record, timeout=STK_CACHE_TTL)
+    return {"ok": True, "data": record}
+
+
+def _extract_callback_metadata(stk_callback):
+    items = (stk_callback.get("CallbackMetadata") or {}).get("Item") or []
+    parsed = {}
+    for item in items:
+        name = item.get("Name")
+        if name:
+            parsed[name] = item.get("Value")
+    return parsed
+
+
+def _settle_listing_fee_callback(checkout_id, meta, receipt_number, phone_number, amount):
+    from .views import _dispatch_new_property_alerts, _publish_blockers
+
+    property_id = meta.get("property_id")
+    user_id = meta.get("user_id")
+    publish_now = bool(meta.get("publish_now", True))
+
+    prop = Property.objects.filter(pk=property_id).first()
+    if not prop:
+        logger.warning("Listing fee callback: property %s not found.", property_id)
+        return
+
+    payer = User.objects.filter(pk=user_id).first() or prop.landlord
+    ref_code = (receipt_number or checkout_id or f"MPESA-{prop.pk}")[:64].upper()
+
+    with transaction.atomic():
+        payment = ListingPayment.objects.filter(reference_code=checkout_id[:64]).first()
+        if payment:
+            payment.reference_code = ref_code
+            payment.property = prop
+            payment.paid_by = payer
+            payment.amount = amount or prop.listing_fee_amount
+            payment.phone_number = phone_number or payment.phone_number
+            payment.payment_method = ListingPayment.PaymentMethod.MPESA
+            payment.status = ListingPayment.Status.PAID
+            payment.paid_at = timezone.now()
+            payment.save()
+        else:
+            ListingPayment.objects.update_or_create(
+                reference_code=ref_code,
+                defaults={
+                    "property": prop,
+                    "paid_by": payer,
+                    "amount": amount or prop.listing_fee_amount,
+                    "phone_number": phone_number or "",
+                    "payment_method": ListingPayment.PaymentMethod.MPESA,
+                    "status": ListingPayment.Status.PAID,
+                    "paid_at": timezone.now(),
+                },
+            )
+
+        prop.refresh_from_db()
+        blockers = _publish_blockers(prop, payer)
+        if publish_now and not blockers:
+            prop.status = Property.Status.AVAILABLE
+            prop.is_verified = prop.is_landlord_verified
+            prop.save(update_fields=["status", "is_verified", "updated_at"])
+            transaction.on_commit(lambda: _dispatch_new_property_alerts(prop.pk))
+
+
+@api_view(["POST"])
+@permission_classes([permissions.AllowAny])
+def mpesa_callback(request):
+    """Safaricom Daraja STK Push callback handler."""
+    body = request.data if isinstance(request.data, dict) else {}
+    stk_callback = (body.get("Body") or {}).get("stkCallback") or body
+
+    checkout_id = stk_callback.get("CheckoutRequestID") or ""
+    result_code = int(stk_callback.get("ResultCode", 1))
+    result_desc = stk_callback.get("ResultDesc") or ""
+
+    cache_key = f"{STK_CACHE_PREFIX}{checkout_id}" if checkout_id else None
+    record = cache.get(cache_key) if cache_key else {}
+    record = dict(record or {})
+    meta = dict(record.get("meta") or {})
+
+    meta_items = _extract_callback_metadata(stk_callback)
+    receipt = str(meta_items.get("MpesaReceiptNumber") or "").strip()
+    phone = str(meta_items.get("PhoneNumber") or record.get("phone_number") or "").strip()
+    cb_amount = meta_items.get("Amount") or record.get("amount")
+
+    if result_code == 0:
+        record["status"] = "completed"
+        record["result_desc"] = result_desc or "Payment confirmed."
+        record["mpesa_receipt_number"] = receipt
+        if meta.get("purpose") == "listing_fee":
+            _settle_listing_fee_callback(checkout_id, meta, receipt, phone, cb_amount)
+    else:
+        record["status"] = "failed"
+        record["result_desc"] = result_desc or "Payment cancelled or failed."
+
+    if cache_key:
+        cache.set(cache_key, record, timeout=STK_CACHE_TTL)
+
+    return Response({"ResultCode": 0, "ResultDesc": "Accepted"}, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated])
+def mpesa_payment_status(request, checkout_request_id):
+    """Poll cached STK push status from the frontend."""
+    record = cache.get(f"{STK_CACHE_PREFIX}{checkout_request_id}")
+    if not record:
+        payment = ListingPayment.objects.filter(reference_code__iexact=checkout_request_id).first()
+        if payment and payment.status == ListingPayment.Status.PAID:
+            return Response(
+                {
+                    "status": "completed",
+                    "checkout_request_id": checkout_request_id,
+                    "mpesa_receipt_number": payment.reference_code,
+                    "result_desc": "Payment confirmed.",
+                },
+                status=status.HTTP_200_OK,
+            )
+        return Response(
+            {"status": "not_found", "detail": "Transaction status not found or expired."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    return Response(record, status=status.HTTP_200_OK)

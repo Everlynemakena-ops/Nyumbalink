@@ -6,7 +6,7 @@ import { useState } from "react";
 
 function formatPrice(price, listingType) {
   const n = Number(price);
-  const formatted = n >= 100000 ? `₹${(n / 100000).toFixed(1)}L` : `₹${n.toLocaleString()}`;
+  const formatted = n >= 100000 ? `KSh${(n / 100000).toFixed(1)}L` : `KSh${n.toLocaleString()}`;
   return listingType === "rent" ? `${formatted}/mo` : formatted;
 }
 

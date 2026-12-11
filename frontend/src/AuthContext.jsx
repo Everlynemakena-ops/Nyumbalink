@@ -1,69 +1,183 @@
-import { createContext, useContext, useEffect, useState } from "react";
-import { fetchMe, loginUser, registerUser } from "./api.js";
+
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useState,
+} from "react";
+
+import apiClient, {
+  extractErrorMessage,
+  getAuthToken,
+  setAuthToken,
+} from "./api";
 
 const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
-  const [token, setToken] = useState(localStorage.getItem("nestfinder_token"));
-  const [loading, setLoading] = useState(true);
+  const [token, setToken] = useState(() => getAuthToken());
+  const [loading, setLoading] = useState(() => Boolean(getAuthToken()));
+
+  const fetchCurrentUser = useCallback(async (activeToken) => {
+    const tokenToUse = activeToken || getAuthToken();
+
+    if (!tokenToUse) {
+      setUser(null);
+      setLoading(false);
+      return null;
+    }
+
+    setLoading(true);
+
+    try {
+      const response = await apiClient.get("/auth/me/");
+      setUser(response.data);
+      return response.data;
+    } catch {
+      setAuthToken(null);
+      setToken(null);
+      setUser(null);
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    if (!token) {
+    if (token) {
+      fetchCurrentUser(token);
+    } else {
       setLoading(false);
-      return;
     }
-    fetchMe()
-      .then(setUser)
-      .catch(() => {
-        localStorage.removeItem("nestfinder_token");
-        setToken(null);
-      })
-      .finally(() => setLoading(false));
-  }, [token]);
+  }, [token, fetchCurrentUser]);
 
-  const login = async (username, password) => {
-    const data = await loginUser({ username, password });
-    localStorage.setItem("nestfinder_token", data.token);
-    setToken(data.token);
-    setUser(data.user);
-  };
+  // LOGIN
+  const login = useCallback(
+    async (credentials) => {
+      try {
+        const response = await apiClient.post(
+          "/auth/login/",
+          credentials
+        );
 
-  const register = async (username, email, password, extra = {}) => {
-    const data = await registerUser({ username, email, password, ...extra });
-    if (data.token) {
-      localStorage.setItem("nestfinder_token", data.token);
-      setToken(data.token);
-      setUser(data.user);
+        const receivedToken = response.data.token;
+        const receivedUser = response.data.user || null;
+
+        if (!receivedToken) {
+          return {
+            ok: false,
+            error: "Login failed. No authentication token received.",
+          };
+        }
+
+        setAuthToken(receivedToken);
+        setToken(receivedToken);
+
+        if (receivedUser) {
+          setUser(receivedUser);
+
+          return {
+            ok: true,
+            user: receivedUser,
+          };
+        }
+
+        const fetched = await fetchCurrentUser(receivedToken);
+
+        if (!fetched) {
+          return {
+            ok: false,
+            error: "Unable to retrieve your account details.",
+          };
+        }
+
+        return {
+          ok: true,
+          user: fetched,
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          error: extractErrorMessage(error, "Login failed."),
+        };
+      }
+    },
+    [fetchCurrentUser]
+  );
+
+  // REGISTER
+  // Registration creates an account only.
+  // The user must log in separately.
+  const register = useCallback(async (payload) => {
+    try {
+      const response = await apiClient.post(
+        "/auth/register/",
+        payload
+      );
+
+      // Never automatically authenticate after registration.
+      setAuthToken(null);
+      setToken(null);
+      setUser(null);
+
+      return {
+        ok: true,
+        data: response.data,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        error: extractErrorMessage(
+          error,
+          "Registration failed."
+        ),
+      };
     }
-    return data; // caller checks data.pending to know whether login happened
-  };
+  }, []);
 
-  const refreshUser = async () => {
-    if (!token) return;
-    const me = await fetchMe();
-    setUser(me);
-    return me;
-  };
+  // LOGOUT
+  const logout = useCallback(async () => {
+    try {
+      await apiClient.post("/auth/logout/");
+    } catch {
+      // Clear local session even if logout endpoint fails.
+    } finally {
+      setAuthToken(null);
+      setToken(null);
+      setUser(null);
+    }
+  }, []);
 
-  const applyNewToken = (newToken) => {
-    localStorage.setItem("nestfinder_token", newToken);
-    setToken(newToken);
-  };
-
-  const logout = () => {
-    localStorage.removeItem("nestfinder_token");
-    setToken(null);
-    setUser(null);
+  const value = {
+    user,
+    token,
+    loading,
+    isAuthenticated: Boolean(token && user),
+    isLandlord: user?.role === "landlord",
+    isHouseHunter: user?.role === "house_hunter",
+    login,
+    register,
+    logout,
+    refreshUser: () => fetchCurrentUser(token),
   };
 
   return (
-    <AuthContext.Provider value={{ user, token, loading, login, register, logout, refreshUser, applyNewToken }}>
+    <AuthContext.Provider value={value}>
       {children}
     </AuthContext.Provider>
   );
 }
 
 export function useAuth() {
-  return useContext(AuthContext);
+  const ctx = useContext(AuthContext);
+
+  if (!ctx) {
+    throw new Error(
+      "useAuth must be used inside an AuthProvider"
+    );
+  }
+
+  return ctx;
 }
