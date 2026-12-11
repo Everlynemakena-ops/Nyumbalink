@@ -12,7 +12,7 @@ import { ThemeProvider, useTheme } from "./pages/Theme.jsx";
 import Navbar from "./components/Navbar.jsx";
 import NyumbaLinkChatbox from "./components/NyumbaLinkChatbox.jsx";
 
-import Homepage from "./pages/Homepage.jsx";
+import Homepage from "./pages/HomePage.jsx";
 import PropertyDetailPage from "./pages/PropertyDetailPage.jsx";
 import SmartMatchesPage from "./pages/SmartMatchesPage.jsx";
 import SavedPropertiesPage from "./pages/SavedPropertiesPage.jsx";
