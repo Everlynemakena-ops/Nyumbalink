@@ -1,8 +1,25 @@
-
 import axios from "axios";
 
-const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000/api";
+const RAW_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL ||
+  import.meta.env.VITE_API_URL ||
+  "http://127.0.0.1:8000/api";
+
+function normalizeApiBaseUrl(rawUrl) {
+  const cleaned = String(rawUrl || "")
+    .trim()
+    .replace(/^\[.*?\]\((.*?)\)$/, "$1")
+    .replace(/[()]/g, "")
+    .replace(/\/+$/, "");
+
+  if (!cleaned) {
+    return "http://127.0.0.1:8000/api";
+  }
+
+  return cleaned.endsWith("/api") ? cleaned : `${cleaned}/api`;
+}
+
+const API_BASE_URL = normalizeApiBaseUrl(RAW_BASE_URL);
 
 const TOKEN_KEY = "nyumbalink_token";
 
@@ -60,7 +77,14 @@ export function extractErrorMessage(
   }
 
   if (typeof data === "string") {
-    return data;
+    const trimmed = data.trim();
+    if (trimmed.startsWith("<!doctype") || trimmed.startsWith("<html")) {
+      const status = error?.response?.status;
+      return status
+        ? `Request failed with status ${status}.`
+        : fallback;
+    }
+    return trimmed || fallback;
   }
 
   if (data.detail) {
