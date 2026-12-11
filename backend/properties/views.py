@@ -834,6 +834,19 @@ class ShortlistViewSet(viewsets.ModelViewSet):
         serializer.save(user=self.request.user)
 
 
+def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+    @action(detail=False, methods=["get"], url_path="compare")
+    def compare(self, request):
+        qs = self.get_queryset().filter(is_selected_for_compare=True)
+        serializer = self.get_serializer(qs, many=True, context={"request": request})
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+
+
+
 class ViewingRequestViewSet(viewsets.ModelViewSet):
     serializer_class = ViewingRequestSerializer
     permission_classes = [permissions.IsAuthenticated, IsOwnerOrAdmin]
