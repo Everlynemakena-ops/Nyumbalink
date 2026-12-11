@@ -1,4 +1,3 @@
-
 import {
   createContext,
   useCallback,
@@ -14,6 +13,33 @@ import apiClient, {
 } from "./api";
 
 const AuthContext = createContext(null);
+
+function extractToken(data) {
+  if (!data || typeof data !== "object") {
+    return null;
+  }
+
+  return (
+    data.token ||
+    data.access ||
+    data.access_token ||
+    data.key ||
+    data.auth_token ||
+    data.data?.token ||
+    data.data?.access ||
+    data.tokens?.access ||
+    data.tokens?.token ||
+    null
+  );
+}
+
+function extractUser(data) {
+  if (!data || typeof data !== "object") {
+    return null;
+  }
+
+  return data.user || data.data?.user || null;
+}
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
@@ -62,8 +88,8 @@ export function AuthProvider({ children }) {
           credentials
         );
 
-        const receivedToken = response.data.token;
-        const receivedUser = response.data.user || null;
+        const receivedToken = extractToken(response.data);
+        const receivedUser = extractUser(response.data);
 
         if (!receivedToken) {
           return {
