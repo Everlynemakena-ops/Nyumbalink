@@ -60,6 +60,23 @@ def _mpesa_base_url():
     return "https://sandbox.safaricom.co.ke"
 
 
+def _resolve_callback_url(callback_url=None):
+    raw = (
+        callback_url
+        or os.getenv("MPESA_CALLBACK_URL")
+        or DEFAULT_CALLBACK_URL
+    )
+    cleaned = str(raw or "").strip().strip('"').strip("'")
+    if not cleaned.startswith("https://"):
+        if cleaned:
+            logger.warning(
+                "Invalid MPESA_CALLBACK_URL '%s'; falling back to DEFAULT_CALLBACK_URL.",
+                cleaned,
+            )
+        return DEFAULT_CALLBACK_URL
+    return cleaned
+
+
 def _get_mpesa_access_token():
     consumer_key = (os.getenv("MPESA_CONSUMER_KEY") or "").strip()
     consumer_secret = (os.getenv("MPESA_CONSUMER_SECRET") or "").strip()
@@ -138,11 +155,7 @@ def initiate_stk_push(
 
     shortcode = (os.getenv("MPESA_SHORTCODE") or "").strip()
     passkey = (os.getenv("MPESA_PASSKEY") or "").strip()
-    resolved_callback = (
-        callback_url
-        or os.getenv("MPESA_CALLBACK_URL")
-        or DEFAULT_CALLBACK_URL
-    ).strip()
+    resolved_callback = _resolve_callback_url(callback_url)
 
     if not shortcode or not passkey:
         checkout_id = f"ws_CO_{uuid.uuid4().hex[:16]}"
