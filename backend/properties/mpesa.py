@@ -50,7 +50,11 @@ def normalize_kenyan_phone(phone_number):
 
 
 def _mpesa_base_url():
-    env = (os.getenv("MPESA_ENV") or "sandbox").strip().lower()
+    env = (
+        os.getenv("MPESA_ENV")
+        or os.getenv("MPESA_ENVIRONMENT")
+        or "sandbox"
+    ).strip().lower()
     if env in ("production", "prod", "live"):
         return "https://api.safaricom.co.ke"
     return "https://sandbox.safaricom.co.ke"
@@ -202,8 +206,30 @@ def initiate_stk_push(
 
     try:
         resp = requests.post(stk_url, json=body, headers=headers, timeout=20)
-        resp.raise_for_status()
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {"raw_text": resp.text}
+        if not resp.ok:
+            logger.error(
+                "M-Pesa STK push HTTP %s: %s | sent_body=%s",
+                resp.status_code,
+                data,
+                {**body, "Password": "***"},
+            )
+            err = (
+                data.get("errorMessage")
+                or data.get("ResponseDescription")
+                or data.get("raw_text")
+                or f"HTTP {resp.status_code} Bad Request from M-Pesa."
+            )
+            return {
+                "ok": False,
+                "ResponseCode": str(data.get("errorCode") or "1"),
+                "ResponseDescription": err,
+                "errorMessage": err,
+                "detail": err,
+            }
     except Exception as exc:
         logger.error("M-Pesa STK push request failed: %s", exc)
         err = f"Failed to send STK prompt: {exc}"
