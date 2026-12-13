@@ -30,7 +30,7 @@ from .models import (
     VerificationSubmission,
     ViewingRequest,
 )
-from .mpesa_daraja import normalize_kenyan_phone, trigger_stk_push
+from .mpesa import normalize_kenyan_phone, trigger_stk_push
 from .serializers import (
     ListingPaymentSerializer,
     LocationSerializer,
