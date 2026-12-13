@@ -4,6 +4,9 @@ from rest_framework.routers import DefaultRouter
 from .views import (
     AdminVerificationSubmissionListView,
     AdminVerificationSubmissionReviewView,
+    ApplicationMoveInPaymentStatusView,
+    ApplicationMoveInPaymentView,
+    ApplicationMoveInStkCallbackView,
     CurrentUserView,
     LandlordDashboardView,
     LandlordListingDetailView,
@@ -65,6 +68,21 @@ urlpatterns = [
         name="admin-verification-review",
     ),
     path("preferences/", UserPreferenceView.as_view(), name="user-preferences"),
+    path(
+        "applications/<uuid:pk>/move-in-payment/",
+        ApplicationMoveInPaymentView.as_view(),
+        name="application-move-in-payment",
+    ),
+    path(
+        "payments/move-in/stk-callback/",
+        ApplicationMoveInStkCallbackView.as_view(),
+        name="move-in-stk-callback",
+    ),
+    path(
+        "payments/move-in/status/<str:checkout_request_id>/",
+        ApplicationMoveInPaymentStatusView.as_view(),
+        name="move-in-payment-status",
+    ),
     path(
         "payments/listing-fee/stk-callback/",
         ListingFeeStkCallbackView.as_view(),

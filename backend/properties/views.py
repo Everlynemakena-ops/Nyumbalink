@@ -1073,6 +1073,528 @@ class AdminVerificationSubmissionReviewView(APIView):
     def patch(self, request, pk):
         return self._review(request, pk, request.data.get("status") or "approve")
 
+import os
+import uuid
+from decimal import Decimal
+
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.db import IntegrityError
+from django.db.models import Q
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from dotenv import load_dotenv
+from google import genai
+from rest_framework import permissions, serializers, status, viewsets
+from rest_framework.authtoken.models import Token
+from rest_framework.decorators import action
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from .models import (
+    ListingPayment,
+    Location,
+    MoveInChecklist,
+    Notification,
+    Property,
+    PropertyImage,
+    RentalApplication,
+    ShortlistItem,
+    UserPreference,
+    VerificationSubmission,
+    ViewingRequest,
+)
+from .mpesa_daraja import normalize_kenyan_phone, trigger_stk_push
+from .serializers import (
+    ListingPaymentSerializer,
+    LocationSerializer,
+    LoginSerializer,
+    MoveInChecklistSerializer,
+    PropertyImageSerializer,
+    PropertySerializer,
+    RegisterSerializer,
+    RentalApplicationSerializer,
+    ShortlistItemSerializer,
+    UserPreferenceSerializer,
+    UserSerializer,
+    VerificationSubmissionSerializer,
+    ViewingRequestSerializer,
+)
+
+User = get_user_model()
+
+
+class _NotificationSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Notification
+        fields = [
+            "id",
+            "notification_type",
+            "title",
+            "message",
+            "is_read",
+            "viewing",
+            "application",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+
+class IsOwnerOrAdmin(permissions.BasePermission):
+    def has_object_permission(self, request, view, obj):
+        if request.user.is_staff or getattr(request.user, "role", None) == User.Role.ADMIN:
+            return True
+
+        if isinstance(obj, Property) and request.method in permissions.SAFE_METHODS:
+            return True
+
+        for attr in ("landlord", "user", "applicant", "house_hunter", "paid_by", "recipient"):
+            owner = getattr(obj, attr, None)
+            if owner is not None:
+                return owner == request.user
+        if hasattr(obj, "property") and hasattr(obj.property, "landlord"):
+            return obj.property.landlord == request.user
+        if hasattr(obj, "application") and hasattr(obj.application, "applicant"):
+            return obj.application.applicant == request.user or (
+                obj.application.property.landlord == request.user
+            )
+        return False
+
+
+def _user_is_verified(user):
+    if not user or not user.is_authenticated:
+        return False
+    if user.is_staff or getattr(user, "role", None) == User.Role.ADMIN or bool(user.is_verified):
+        return True
+    submission = VerificationSubmission.objects.filter(user=user).first()
+    return bool(submission and submission.status == VerificationSubmission.Status.APPROVED)
+
+
+def _user_verification_status(user):
+    if not user or not user.is_authenticated:
+        return "unverified"
+    submission = VerificationSubmission.objects.filter(user=user).first()
+    if submission:
+        return submission.status
+    if user.is_staff or getattr(user, "role", None) == User.Role.ADMIN or bool(user.is_verified):
+        return VerificationSubmission.Status.APPROVED
+    return "unverified"
+
+
+def _property_publish_blockers(prop):
+    blockers = []
+    if not prop.is_landlord_verified:
+        blockers.append("Landlord verification must be approved before publishing live.")
+    if not prop.listing_fee_paid:
+        blockers.append(
+            f"Listing fee (KES {prop.listing_fee_amount}) must be paid before publishing live."
+        )
+    return blockers
+
+
+def _serialize_landlord_listing(request, prop):
+    data = dict(PropertySerializer(prop, context={"request": request}).data)
+    now = timezone.now()
+    anchor = prop.updated_at or prop.created_at or now
+    days_vacant = max(0, (now - anchor).days)
+    raw_status = prop.status
+    data.setdefault("raw_status", raw_status)
+    data["days_vacant"] = days_vacant
+    data["vacancy_days"] = days_vacant
+    data["is_landlord_verified"] = bool(prop.is_landlord_verified)
+    data["can_publish_live"] = bool(prop.can_publish_live)
+    return data
+
+
+class RegisterView(APIView):
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        serializer = RegisterSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = serializer.save()
+        token, _ = Token.objects.get_or_create(user=user)
+        return Response(
+            {
+                "token": token.key,
+                "user": UserSerializer(user, context={"request": request}).data,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class LoginView(APIView):
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        serializer = LoginSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = serializer.validated_data["user"]
+        token, _ = Token.objects.get_or_create(user=user)
+        return Response(
+            {
+                "token": token.key,
+                "user": UserSerializer(user, context={"request": request}).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class LogoutView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        Token.objects.filter(user=request.user).delete()
+        return Response({"detail": "Logged out successfully."}, status=status.HTTP_200_OK)
+
+
+class CurrentUserView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        return Response(
+            UserSerializer(request.user, context={"request": request}).data,
+            status=status.HTTP_200_OK,
+        )
+
+    def patch(self, request):
+        serializer = UserSerializer(
+            request.user,
+            data=request.data,
+            partial=True,
+            context={"request": request},
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+class LandlordDashboardView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        props = list(
+            Property.objects.filter(landlord=user)
+            .select_related("location", "landlord")
+            .prefetch_related("images", "listing_payments")
+        )
+        viewings = list(
+            ViewingRequest.objects.filter(property__landlord=user)
+            .select_related("property", "house_hunter")
+            .order_by("-created_at")
+        )
+        applications = list(
+            RentalApplication.objects.filter(property__landlord=user)
+            .select_related("property", "applicant", "viewing")
+            .order_by("-created_at")
+        )
+        payments = list(
+            ListingPayment.objects.filter(property__landlord=user)
+            .select_related("property", "paid_by")
+            .order_by("-created_at")
+        )
+
+        serialized_listings = [_serialize_landlord_listing(request, p) for p in props]
+
+        combined_requests = []
+        for v in viewings:
+            combined_requests.append(
+                {
+                    "id": str(v.id),
+                    "kind": "viewing",
+                    "request_type": "Viewing Request",
+                    "property": str(v.property_id),
+                    "property_title": v.property.title,
+                    "requester_name": v.house_hunter.get_full_name() or v.house_hunter.username,
+                    "preferred_date": str(v.preferred_date),
+                    "preferred_time_slot": v.preferred_time_slot,
+                    "viewing_mode": v.viewing_mode,
+                    "status": v.get_status_display(),
+                    "raw_status": v.status,
+                    "created_at": v.created_at.isoformat() if v.created_at else None,
+                }
+            )
+        for app in applications:
+            combined_requests.append(
+                {
+                    "id": str(app.id),
+                    "kind": "application",
+                    "request_type": "Rental Application",
+                    "property": str(app.property_id),
+                    "property_title": app.property.title,
+                    "requester_name": app.applicant.get_full_name() or app.applicant.username,
+                    "move_in_date": str(app.move_in_date),
+                    "agreed_rent": float(app.agreed_rent or 0),
+                    "agreed_deposit": float(app.agreed_deposit or 0),
+                    "status": app.get_status_display(),
+                    "raw_status": app.status,
+                    "created_at": app.created_at.isoformat() if app.created_at else None,
+                }
+            )
+        combined_requests.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+
+        revenue_statuses = {
+            RentalApplication.Status.APPROVED,
+            RentalApplication.Status.DEPOSIT_PAID,
+            RentalApplication.Status.ACTIVE_LEASE,
+        }
+        transactions = []
+        total_revenue = Decimal("0.00")
+
+        for app in applications:
+            if app.status in revenue_statuses:
+                amount = Decimal(app.agreed_deposit or 0) + Decimal(app.agreed_rent or 0)
+                if amount <= 0:
+                    amount = Decimal(app.agreed_rent or 0)
+                total_revenue += amount
+                transactions.append(
+                    {
+                        "id": f"APP-{str(app.id)[:8]}",
+                        "date": (app.reviewed_at or app.created_at).strftime("%Y-%m-%d"),
+                        "description": f"Tenancy / Deposit - {app.property.title}",
+                        "amount_kes": float(amount),
+                        "status": app.get_status_display(),
+                    }
+                )
+
+        for pay in payments:
+            if pay.status == ListingPayment.Status.PAID:
+                transactions.append(
+                    {
+                        "id": f"FEE-{str(pay.id)[:8]}",
+                        "date": (pay.paid_at or pay.created_at).strftime("%Y-%m-%d"),
+                        "description": f"Listing Fee ({pay.reference_code}) - {pay.property.title}",
+                        "amount_kes": -float(pay.amount),
+                        "status": "Paid",
+                    }
+                )
+
+        available_balance = max(Decimal("0.00"), total_revenue)
+        verification_status = _user_verification_status(user)
+        is_verified = _user_is_verified(user)
+
+        return Response(
+            {
+                "available_balance": float(available_balance),
+                "total_revenue": float(total_revenue),
+                "is_verified": is_verified,
+                "verification_status": verification_status,
+                "default_listing_fee": float(Property.DEFAULT_LISTING_FEE),
+                "listings": serialized_listings,
+                "requests": combined_requests,
+                "transactions": transactions,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class LandlordListingDetailView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def patch(self, request, pk):
+        prop = (
+            Property.objects.select_related("location", "landlord")
+            .prefetch_related("images", "listing_payments")
+            .filter(pk=pk, landlord=request.user)
+            .first()
+        )
+        if not prop:
+            return Response(
+                {"detail": "Listing not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        next_status = str(request.data.get("status") or "").strip().lower()
+        valid_statuses = {choice for choice, _ in Property.Status.choices}
+        if next_status not in valid_statuses:
+            return Response(
+                {"detail": f"Invalid status '{next_status}'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if next_status == Property.Status.AVAILABLE:
+            blockers = _property_publish_blockers(prop)
+            if blockers:
+                return Response(
+                    {"detail": " ".join(blockers), "blockers": blockers},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        prop.status = next_status
+        prop.save(update_fields=["status", "updated_at"])
+        return Response(
+            _serialize_landlord_listing(request, prop),
+            status=status.HTTP_200_OK,
+        )
+
+
+load_dotenv(os.path.join(settings.BASE_DIR, ".env"), override=True)
+
+
+class NyumbaLinkChatView(APIView):
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        user_message = str(request.data.get("message") or "").strip()
+        portal = str(request.data.get("portal") or "house_hunter").strip().lower()
+
+        if not user_message:
+            return Response(
+                {"detail": "Message is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        api_key = os.environ.get("GEMINI_API_KEY") or getattr(settings, "GEMINI_API_KEY", "")
+        if not api_key:
+            return Response(
+                {"detail": "GEMINI_API_KEY is not configured on the server."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        available_props = (
+            Property.objects.filter(status=Property.Status.AVAILABLE)
+            .select_related("location")
+            .order_by("-created_at")[:25]
+        )
+
+        listing_lines = []
+        for prop in available_props:
+            loc_parts = []
+            if prop.location:
+                for part in (
+                    prop.location.estate_or_area,
+                    prop.location.town_or_subcounty,
+                    prop.location.county,
+                ):
+                    if part and part not in loc_parts:
+                        loc_parts.append(part)
+            loc_str = ", ".join(loc_parts) if loc_parts else "Location not specified"
+            rent_str = (
+                f"KES {prop.monthly_rent:,.0f}/month"
+                if prop.monthly_rent is not None
+                else "Rent on inquiry"
+            )
+            prop_type = (
+                prop.get_property_type_display()
+                if hasattr(prop, "get_property_type_display")
+                else prop.property_type
+            )
+            listing_lines.append(f"- {prop.title} ({prop_type}) in {loc_str}: {rent_str}")
+
+        listings_context = (
+            "\n".join(listing_lines)
+            if listing_lines
+            else "No currently available listings in the database."
+        )
+
+        role_instruction = (
+            "You are assisting a landlord on NyumbaLink with listing visibility, verification, listing fees, and tenant requests."
+            if portal == "landlord"
+            else "You are assisting a house hunter on NyumbaLink in finding available rentals, towns/estates, and monthly rent in KES."
+        )
+
+        prompt = (
+            f"{role_instruction}\n"
+            "Use only the available property listings below when referencing current rentals and prices in KES.\n"
+            "If no matching listing is in the list, say so clearly and suggest checking other towns or filters.\n\n"
+            f"Available Properties:\n{listings_context}\n\n"
+            f"User Question: {user_message}"
+        )
+
+        try:
+            client = genai.Client(api_key=api_key)
+            response = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=prompt,
+            )
+            reply_text = (response.text or "").strip() or "I couldn't generate a response right now."
+            return Response({"reply": reply_text}, status=status.HTTP_200_OK)
+        except Exception as exc:
+            return Response(
+                {"detail": f"AI assistant error: {exc}"},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+
+class AdminVerificationSubmissionListView(APIView):
+    permission_classes = [permissions.IsAdminUser]
+
+    def get(self, request):
+        qs = VerificationSubmission.objects.select_related("user", "reviewed_by").all()
+
+        status_filter = (request.query_params.get("status") or "").strip().lower()
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+
+        serializer = VerificationSubmissionSerializer(
+            qs, many=True, context={"request": request}
+        )
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+class AdminVerificationSubmissionReviewView(APIView):
+    permission_classes = [permissions.IsAdminUser]
+
+    def _review(self, request, pk, target_status):
+        submission = (
+            VerificationSubmission.objects.select_related("user").filter(pk=pk).first()
+        )
+        if not submission:
+            return Response(
+                {"detail": "Verification submission not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        action_name = str(
+            request.data.get("action")
+            or request.data.get("status")
+            or target_status
+            or ""
+        ).strip().lower()
+        if action_name in ("approve", "approved"):
+            submission.status = VerificationSubmission.Status.APPROVED
+            notif_type = Notification.NotificationType.VERIFICATION_APPROVED
+            title = "Account Verification Approved"
+            default_msg = "Your verification submission has been approved."
+        elif action_name in ("reject", "rejected"):
+            submission.status = VerificationSubmission.Status.REJECTED
+            notif_type = Notification.NotificationType.VERIFICATION_REJECTED
+            title = "Account Verification Rejected"
+            default_msg = "Your verification submission was rejected."
+        else:
+            return Response(
+                {"detail": "Invalid review action. Use 'approve' or 'reject'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        submission.reviewed_by = request.user
+        submission.reviewed_at = timezone.now()
+        if "admin_note" in request.data:
+            submission.admin_note = request.data["admin_note"]
+        elif "note" in request.data:
+            submission.admin_note = request.data["note"]
+        submission.save()
+
+        Notification.objects.create(
+            recipient=submission.user,
+            notification_type=notif_type,
+            title=title,
+            message=submission.admin_note or default_msg,
+        )
+
+        serializer = VerificationSubmissionSerializer(
+            submission, context={"request": request}
+        )
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    def post(self, request, pk):
+        return self._review(request, pk, "approve")
+
+    def patch(self, request, pk):
+        return self._review(request, pk, request.data.get("status") or "approve")
+
 
 class VerificationSubmissionView(APIView):
     permission_classes = [permissions.IsAuthenticated]
@@ -1239,18 +1761,55 @@ class PropertyViewSet(viewsets.ModelViewSet):
         prop = self.get_object()
         self.check_object_permissions(request, prop)
 
-        phone_number = str(
-            request.data.get("phone_number")
-            or request.user.phone_number
-            or ""
-        ).strip()
-        checkout_request_id = f"ws_CO_{uuid.uuid4().hex[:16]}"
-        ref_code = f"STK-{uuid.uuid4().hex[:10].upper()}"
+        raw_phone = request.data.get("phone_number") or request.user.phone_number or ""
+        phone_number = normalize_kenyan_phone(raw_phone)
+        if not phone_number:
+            return Response(
+                {"detail": "Enter a valid Safaricom phone number (e.g., 0712345678)."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
+        amount = int(round(float(prop.listing_fee_amount or Property.DEFAULT_LISTING_FEE)))
+        if amount < 1:
+            return Response(
+                {"detail": "Invalid listing fee amount."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        callback_url = (
+            os.environ.get("MPESA_LISTING_CALLBACK_URL")
+            or "https://nyumbalink-backend-z4q7.onrender.com/api/payments/listing-fee/stk-callback/"
+        )
+        try:
+            stk_res = trigger_stk_push(
+                phone_number=phone_number,
+                amount=amount,
+                account_reference=f"FEE-{str(prop.id)[:8].upper()}",
+                transaction_desc="Listing Fee",
+                callback_url=callback_url,
+            )
+        except Exception as exc:
+            return Response(
+                {"detail": f"M-Pesa gateway error: {exc}"},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        checkout_request_id = str(stk_res.get("CheckoutRequestID") or "").strip()
+        if not checkout_request_id:
+            return Response(
+                {
+                    "detail": stk_res.get("errorMessage")
+                    or stk_res.get("ResponseDescription")
+                    or "Could not initiate M-Pesa payment. Check your number and try again."
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        ref_code = f"STK-{uuid.uuid4().hex[:10].upper()}"
         payment = ListingPayment.objects.create(
             property=prop,
             paid_by=request.user,
-            amount=prop.listing_fee_amount or Property.DEFAULT_LISTING_FEE,
+            amount=amount,
             phone_number=phone_number,
             payment_method=ListingPayment.PaymentMethod.MPESA,
             checkout_request_id=checkout_request_id,
@@ -1258,23 +1817,15 @@ class PropertyViewSet(viewsets.ModelViewSet):
             status=ListingPayment.Status.PENDING,
         )
 
-        # In local/non-Safaricom-gateway environments, auto-confirm after creation
-        # or via callback so status polling transitions cleanly to PAID.
-        auto_confirm = request.data.get("auto_confirm", True)
-        if auto_confirm:
-            payment.status = ListingPayment.Status.PAID
-            payment.paid_at = timezone.now()
-            payment.save()
-            if request.data.get("publish_now") and prop.is_landlord_verified:
-                prop.status = Property.Status.AVAILABLE
-                prop.save(update_fields=["status", "updated_at"])
-
         return Response(
             {
                 "checkout_request_id": checkout_request_id,
                 "CheckoutRequestID": checkout_request_id,
                 "payment_id": str(payment.id),
                 "status": payment.status,
+                "customer_message": stk_res.get(
+                    "CustomerMessage", "Check your phone to enter your M-Pesa PIN."
+                ),
             },
             status=status.HTTP_200_OK,
         )
@@ -1636,6 +2187,182 @@ class MoveInChecklistViewSet(viewsets.ModelViewSet):
             return qs
         return qs.filter(
             Q(application__applicant=user) | Q(application__property__landlord=user)
+        )
+
+
+class ApplicationMoveInPaymentView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        application = get_object_or_404(
+            RentalApplication.objects.select_related("property", "property__landlord", "applicant"),
+            pk=pk,
+        )
+
+        is_allowed = (
+            request.user.is_staff
+            or application.applicant == request.user
+            or application.property.landlord == request.user
+        )
+        if not is_allowed:
+            return Response(
+                {"detail": "Not authorized to initiate move-in payment for this application."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        raw_phone = (
+            request.data.get("phone_number")
+            or request.data.get("phone")
+            or request.data.get("mpesa_phone")
+            or ""
+        )
+        phone_number = normalize_kenyan_phone(raw_phone)
+        if not phone_number:
+            return Response(
+                {"detail": "Could not initiate M-Pesa payment. Enter a valid Safaricom number (e.g., 0712345678)."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        default_total = Decimal(application.agreed_deposit or 0) + Decimal(application.agreed_rent or 0)
+        if default_total <= 0:
+            default_total = Decimal(application.property.monthly_rent or 0)
+
+        raw_amount = (
+            request.data.get("amount")
+            or request.data.get("total_payable")
+            or default_total
+        )
+        try:
+            amount = int(round(float(raw_amount)))
+        except (TypeError, ValueError):
+            amount = 0
+
+        if amount < 1:
+            return Response(
+                {"detail": "Invalid move-in payment amount."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        callback_url = (
+            os.environ.get("MPESA_MOVEIN_CALLBACK_URL")
+            or os.environ.get("MPESA_CALLBACK_URL")
+            or "https://nyumbalink-backend-z4q7.onrender.com/api/payments/move-in/stk-callback/"
+        )
+
+        try:
+            stk_res = trigger_stk_push(
+                phone_number=phone_number,
+                amount=amount,
+                account_reference=f"MOVE-{str(application.id)[:7].upper()}",
+                transaction_desc="Move-In Fee",
+                callback_url=callback_url,
+            )
+        except Exception as exc:
+            return Response(
+                {"detail": f"Could not initiate M-Pesa payment: {exc}"},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        checkout_request_id = str(stk_res.get("CheckoutRequestID") or "").strip()
+        if not checkout_request_id:
+            return Response(
+                {
+                    "detail": stk_res.get("errorMessage")
+                    or stk_res.get("ResponseDescription")
+                    or "Could not initiate M-Pesa payment. Check your number and try again."
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        checklist, _ = MoveInChecklist.objects.get_or_create(application=application)
+        # Store checkout_request_id if your MoveInChecklist model has that field:
+        if hasattr(checklist, "checkout_request_id"):
+            checklist.checkout_request_id = checkout_request_id
+            checklist.save(update_fields=["checkout_request_id"])
+
+        return Response(
+            {
+                "checkout_request_id": checkout_request_id,
+                "CheckoutRequestID": checkout_request_id,
+                "phone_number": phone_number,
+                "amount": amount,
+                "status": "PENDING",
+                "customer_message": stk_res.get(
+                    "CustomerMessage", "Check your phone to enter your M-Pesa PIN."
+                ),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class ApplicationMoveInStkCallbackView(APIView):
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        body = request.data.get("Body", {}) if isinstance(request.data, dict) else {}
+        stk_callback = body.get("stkCallback", {}) if isinstance(body, dict) else {}
+        checkout_request_id = str(
+            stk_callback.get("CheckoutRequestID")
+            or request.data.get("checkout_request_id")
+            or ""
+        ).strip()
+        result_code = stk_callback.get("ResultCode", request.data.get("ResultCode", 1))
+
+        if checkout_request_id and int(result_code) == 0:
+            checklist = (
+                MoveInChecklist.objects.select_related("application", "application__property", "application__applicant")
+                .filter(checkout_request_id=checkout_request_id)
+                .first()
+                if hasattr(MoveInChecklist, "checkout_request_id")
+                else None
+            )
+            if checklist and checklist.application:
+                app = checklist.application
+                if hasattr(RentalApplication.Status, "DEPOSIT_PAID"):
+                    app.status = RentalApplication.Status.DEPOSIT_PAID
+                    app.save(update_fields=["status", "updated_at"])
+                Notification.objects.create(
+                    recipient=app.applicant,
+                    notification_type=getattr(
+                        Notification.NotificationType,
+                        "APPLICATION_APPROVED",
+                        list(Notification.NotificationType.values)[0],
+                    ),
+                    title="Move-In Payment Confirmed",
+                    message=f"Your move-in payment for '{app.property.title}' has been received.",
+                    application=app,
+                )
+
+        return Response({"ResultCode": 0, "ResultDesc": "Accepted"}, status=status.HTTP_200_OK)
+
+
+class ApplicationMoveInPaymentStatusView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, checkout_request_id):
+        checklist = (
+            MoveInChecklist.objects.select_related("application")
+            .filter(checkout_request_id=checkout_request_id)
+            .first()
+            if hasattr(MoveInChecklist, "checkout_request_id")
+            else None
+        )
+        paid = bool(
+            checklist
+            and checklist.application
+            and checklist.application.status
+            in {
+                getattr(RentalApplication.Status, "DEPOSIT_PAID", ""),
+                getattr(RentalApplication.Status, "ACTIVE_LEASE", ""),
+            }
+        )
+        return Response(
+            {
+                "checkout_request_id": checkout_request_id,
+                "status": "PAID" if paid else "PENDING",
+                "paid": paid,
+            },
+            status=status.HTTP_200_OK,
         )
 
 

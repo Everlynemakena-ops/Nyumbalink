@@ -12,16 +12,17 @@ from rest_framework import permissions, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
-from .models import ListingPayment, Property, User
+from .models import ListingPayment, MoveInChecklist, Notification, Property, RentalApplication, User
 
 logger = logging.getLogger(__name__)
 
 STK_CACHE_PREFIX = "nyumbalink_stk_"
 STK_CACHE_TTL = 60 * 30  # 30 minutes
+DEFAULT_CALLBACK_URL = "https://nyumbalink-backend-z4q7.onrender.com/api/payments/move-in/stk-callback/"
 
 
 def _format_mpesa_phone(phone_number):
-    digits = "".join(ch for ch in (phone_number or "") if ch.isdigit())
+    digits = "".join(ch for ch in (str(phone_number) if phone_number is not None else "") if ch.isdigit())
     if not digits:
         return None
     if digits.startswith("254") and len(digits) == 12:
@@ -77,10 +78,11 @@ def initiate_stk_push(
     account_reference="NyumbaLink",
     transaction_desc="NyumbaLink Payment",
     meta=None,
+    callback_url=None,
 ):
     """
-    Initiate an M-Pesa STK Push and store transaction metadata in cache
-    for callback settlement and frontend status polling.
+    Initiate an M-Pesa STK Push to any valid Kenyan Safaricom number and store
+    transaction metadata in cache for callback settlement and frontend polling.
     """
     formatted_phone = _format_mpesa_phone(phone_number)
     if not formatted_phone:
@@ -99,10 +101,13 @@ def initiate_stk_push(
 
     shortcode = (os.getenv("MPESA_SHORTCODE") or "").strip()
     passkey = (os.getenv("MPESA_PASSKEY") or "").strip()
-    callback_url = (os.getenv("MPESA_CALLBACK_URL") or "").strip()
+    resolved_callback = (
+        callback_url
+        or os.getenv("MPESA_CALLBACK_URL")
+        or DEFAULT_CALLBACK_URL
+    ).strip()
 
-    # Local dev / unconfigured Daraja fallback so workflows can still be tested cleanly
-    if not shortcode or not passkey or not callback_url:
+    if not shortcode or not passkey:
         checkout_id = f"ws_CO_{uuid.uuid4().hex[:16]}"
         merchant_id = f"mr_{uuid.uuid4().hex[:12]}"
         record = {
@@ -114,7 +119,7 @@ def initiate_stk_push(
             "account_reference": account_reference,
             "meta": meta or {},
             "simulated": True,
-            "result_desc": "STK push simulated (Daraja credentials/callback URL not set).",
+            "result_desc": "STK push simulated (MPESA_SHORTCODE / MPESA_PASSKEY not set).",
             "mpesa_receipt_number": "",
         }
         cache.set(f"{STK_CACHE_PREFIX}{checkout_id}", record, timeout=STK_CACHE_TTL)
@@ -141,7 +146,7 @@ def initiate_stk_push(
         "PartyA": formatted_phone,
         "PartyB": shortcode,
         "PhoneNumber": formatted_phone,
-        "CallBackURL": callback_url,
+        "CallBackURL": resolved_callback,
         "AccountReference": str(account_reference)[:12] or "NyumbaLink",
         "TransactionDesc": str(transaction_desc)[:13] or "NyumbaLink",
     }
@@ -239,6 +244,44 @@ def _settle_listing_fee_callback(checkout_id, meta, receipt_number, phone_number
             transaction.on_commit(lambda: _dispatch_new_property_alerts(prop.pk))
 
 
+def _settle_move_in_callback(meta, receipt_number):
+    application_id = meta.get("application_id")
+    if not application_id:
+        return
+
+    app = (
+        RentalApplication.objects.select_related("property", "applicant")
+        .filter(pk=application_id)
+        .first()
+    )
+    if not app:
+        return
+
+    with transaction.atomic():
+        if hasattr(RentalApplication.Status, "DEPOSIT_PAID"):
+            app.status = RentalApplication.Status.DEPOSIT_PAID
+            app.save(update_fields=["status", "updated_at"])
+        checklist, _ = MoveInChecklist.objects.get_or_create(application=app)
+        if hasattr(checklist, "deposit_paid"):
+            checklist.deposit_paid = True
+            checklist.save(update_fields=["deposit_paid"])
+
+        Notification.objects.create(
+            recipient=app.applicant,
+            notification_type=getattr(
+                Notification.NotificationType,
+                "APPLICATION_APPROVED",
+                list(Notification.NotificationType.values)[0],
+            ),
+            title="Move-In Payment Confirmed",
+            message=(
+                f"Move-in payment confirmed for '{app.property.title}'"
+                + (f" (Receipt: {receipt_number})." if receipt_number else ".")
+            ),
+            application=app,
+        )
+
+
 @api_view(["POST"])
 @permission_classes([permissions.AllowAny])
 def mpesa_callback(request):
@@ -266,6 +309,8 @@ def mpesa_callback(request):
         record["mpesa_receipt_number"] = receipt
         if meta.get("purpose") == "listing_fee":
             _settle_listing_fee_callback(checkout_id, meta, receipt, phone, cb_amount)
+        elif meta.get("purpose") == "move_in":
+            _settle_move_in_callback(meta, receipt)
     else:
         record["status"] = "failed"
         record["result_desc"] = result_desc or "Payment cancelled or failed."
