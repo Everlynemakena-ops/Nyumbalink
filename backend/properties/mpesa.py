@@ -12,17 +12,28 @@ from rest_framework import permissions, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
-from .models import ListingPayment, MoveInChecklist, Notification, Property, RentalApplication, User
+from .models import (
+    ListingPayment,
+    MoveInChecklist,
+    Notification,
+    Property,
+    RentalApplication,
+    User,
+)
 
 logger = logging.getLogger(__name__)
 
 STK_CACHE_PREFIX = "nyumbalink_stk_"
 STK_CACHE_TTL = 60 * 30  # 30 minutes
-DEFAULT_CALLBACK_URL = "https://nyumbalink-backend-z4q7.onrender.com/api/payments/move-in/stk-callback/"
+DEFAULT_CALLBACK_URL = (
+    "https://nyumbalink-backend-z4q7.onrender.com/api/payments/move-in/stk-callback/"
+)
 
 
 def _format_mpesa_phone(phone_number):
-    digits = "".join(ch for ch in (str(phone_number) if phone_number is not None else "") if ch.isdigit())
+    digits = "".join(
+        ch for ch in (str(phone_number) if phone_number is not None else "") if ch.isdigit()
+    )
     if not digits:
         return None
     if digits.startswith("254") and len(digits) == 12:
@@ -32,6 +43,10 @@ def _format_mpesa_phone(phone_number):
     if len(digits) == 9:
         return f"254{digits}"
     return None
+
+
+def normalize_kenyan_phone(phone_number):
+    return _format_mpesa_phone(phone_number)
 
 
 def _mpesa_base_url():
@@ -86,18 +101,36 @@ def initiate_stk_push(
     """
     formatted_phone = _format_mpesa_phone(phone_number)
     if not formatted_phone:
+        err = "Enter a valid Kenyan phone number (e.g. 07XXXXXXXX or 2547XXXXXXXX)."
         return {
             "ok": False,
-            "detail": "Enter a valid Kenyan phone number (e.g. 07XXXXXXXX or 2547XXXXXXXX).",
+            "ResponseCode": "1",
+            "ResponseDescription": err,
+            "errorMessage": err,
+            "detail": err,
         }
 
     try:
         numeric_amount = int(round(float(amount)))
     except (TypeError, ValueError):
-        return {"ok": False, "detail": "Invalid payment amount."}
+        err = "Invalid payment amount."
+        return {
+            "ok": False,
+            "ResponseCode": "1",
+            "ResponseDescription": err,
+            "errorMessage": err,
+            "detail": err,
+        }
 
     if numeric_amount < 1:
-        return {"ok": False, "detail": "Payment amount must be at least KES 1."}
+        err = "Payment amount must be at least KES 1."
+        return {
+            "ok": False,
+            "ResponseCode": "1",
+            "ResponseDescription": err,
+            "errorMessage": err,
+            "detail": err,
+        }
 
     shortcode = (os.getenv("MPESA_SHORTCODE") or "").strip()
     passkey = (os.getenv("MPESA_PASSKEY") or "").strip()
@@ -110,6 +143,7 @@ def initiate_stk_push(
     if not shortcode or not passkey:
         checkout_id = f"ws_CO_{uuid.uuid4().hex[:16]}"
         merchant_id = f"mr_{uuid.uuid4().hex[:12]}"
+        customer_msg = "Check your phone to enter your M-Pesa PIN."
         record = {
             "status": "pending",
             "checkout_request_id": checkout_id,
@@ -123,11 +157,24 @@ def initiate_stk_push(
             "mpesa_receipt_number": "",
         }
         cache.set(f"{STK_CACHE_PREFIX}{checkout_id}", record, timeout=STK_CACHE_TTL)
-        return {"ok": True, "data": record}
+        return {
+            "ok": True,
+            "ResponseCode": "0",
+            "CheckoutRequestID": checkout_id,
+            "MerchantRequestID": merchant_id,
+            "CustomerMessage": customer_msg,
+            "data": record,
+        }
 
     token, auth_err = _get_mpesa_access_token()
     if auth_err:
-        return {"ok": False, "detail": auth_err}
+        return {
+            "ok": False,
+            "ResponseCode": "1",
+            "ResponseDescription": auth_err,
+            "errorMessage": auth_err,
+            "detail": auth_err,
+        }
 
     timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
     password = base64.b64encode(f"{shortcode}{passkey}{timestamp}".encode()).decode()
@@ -141,7 +188,9 @@ def initiate_stk_push(
         "BusinessShortCode": shortcode,
         "Password": password,
         "Timestamp": timestamp,
-        "TransactionType": (os.getenv("MPESA_TRANSACTION_TYPE") or "CustomerPayBillOnline").strip(),
+        "TransactionType": (
+            os.getenv("MPESA_TRANSACTION_TYPE") or "CustomerPayBillOnline"
+        ).strip(),
         "Amount": numeric_amount,
         "PartyA": formatted_phone,
         "PartyB": shortcode,
@@ -157,18 +206,32 @@ def initiate_stk_push(
         data = resp.json()
     except Exception as exc:
         logger.error("M-Pesa STK push request failed: %s", exc)
-        return {"ok": False, "detail": f"Failed to send STK prompt: {exc}"}
-
-    if str(data.get("ResponseCode")) != "0":
+        err = f"Failed to send STK prompt: {exc}"
         return {
             "ok": False,
-            "detail": data.get("ResponseDescription")
+            "ResponseCode": "1",
+            "ResponseDescription": err,
+            "errorMessage": err,
+            "detail": err,
+        }
+
+    if str(data.get("ResponseCode")) != "0":
+        err = (
+            data.get("ResponseDescription")
             or data.get("errorMessage")
-            or "M-Pesa rejected the STK push request.",
+            or "M-Pesa rejected the STK push request."
+        )
+        return {
+            "ok": False,
+            "ResponseCode": str(data.get("ResponseCode") or "1"),
+            "ResponseDescription": err,
+            "errorMessage": err,
+            "detail": err,
         }
 
     checkout_id = data.get("CheckoutRequestID") or f"ws_CO_{uuid.uuid4().hex[:16]}"
     merchant_id = data.get("MerchantRequestID") or ""
+    customer_msg = data.get("CustomerMessage") or "Prompt sent to phone."
     record = {
         "status": "pending",
         "checkout_request_id": checkout_id,
@@ -177,11 +240,36 @@ def initiate_stk_push(
         "amount": numeric_amount,
         "account_reference": account_reference,
         "meta": meta or {},
-        "result_desc": data.get("CustomerMessage") or "Prompt sent to phone.",
+        "result_desc": customer_msg,
         "mpesa_receipt_number": "",
     }
     cache.set(f"{STK_CACHE_PREFIX}{checkout_id}", record, timeout=STK_CACHE_TTL)
-    return {"ok": True, "data": record}
+    return {
+        "ok": True,
+        "ResponseCode": "0",
+        "CheckoutRequestID": checkout_id,
+        "MerchantRequestID": merchant_id,
+        "CustomerMessage": customer_msg,
+        "data": record,
+    }
+
+
+def trigger_stk_push(
+    phone_number,
+    amount,
+    account_reference="NyumbaLink",
+    transaction_desc="NyumbaLink Payment",
+    callback_url=None,
+    meta=None,
+):
+    return initiate_stk_push(
+        phone_number=phone_number,
+        amount=amount,
+        account_reference=account_reference,
+        transaction_desc=transaction_desc,
+        meta=meta,
+        callback_url=callback_url,
+    )
 
 
 def _extract_callback_metadata(stk_callback):
@@ -327,7 +415,9 @@ def mpesa_payment_status(request, checkout_request_id):
     """Poll cached STK push status from the frontend."""
     record = cache.get(f"{STK_CACHE_PREFIX}{checkout_request_id}")
     if not record:
-        payment = ListingPayment.objects.filter(reference_code__iexact=checkout_request_id).first()
+        payment = ListingPayment.objects.filter(
+            reference_code__iexact=checkout_request_id
+        ).first()
         if payment and payment.status == ListingPayment.Status.PAID:
             return Response(
                 {
