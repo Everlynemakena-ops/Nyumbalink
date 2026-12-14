@@ -535,17 +535,32 @@ class VerificationSubmissionView(APIView):
         return Response(serializer.data, status=status.HTTP_200_OK)
 
     def post(self, request):
+        existing = VerificationSubmission.objects.filter(user=request.user).first()
         serializer = VerificationSubmissionSerializer(
-            data=request.data, context={"request": request}
+            instance=existing,
+            data=request.data,
+            partial=bool(existing),
+            context={"request": request},
         )
         serializer.is_valid(raise_exception=True)
-        submission = serializer.save(user=request.user)
+        submission = serializer.save(
+            user=request.user,
+            status=VerificationSubmission.Status.PENDING,
+            reviewed_by=None,
+            reviewed_at=None,
+        )
         return Response(
             VerificationSubmissionSerializer(
                 submission, context={"request": request}
             ).data,
-            status=status.HTTP_201_CREATED,
+            status=status.HTTP_200_OK if existing else status.HTTP_201_CREATED,
         )
+
+    def put(self, request):
+        return self.post(request)
+
+    def patch(self, request):
+        return self.post(request)
 
 
 class LocationViewSet(viewsets.ReadOnlyModelViewSet):
@@ -642,15 +657,14 @@ class PropertyViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         prop = serializer.save(landlord=self.request.user)
-        uploaded_files = (
-            self.request.FILES.getlist("uploaded_images")
-            or self.request.FILES.getlist("images")
-        )
-        for idx, file_obj in enumerate(uploaded_files):
+        # `uploaded_images` and `image` are already persisted in PropertySerializer.create().
+        # Only save any extra `images` files if provided separately.
+        extra_files = self.request.FILES.getlist("images")
+        for file_obj in extra_files:
             PropertyImage.objects.create(
                 property=prop,
                 image=file_obj,
-                is_primary=(idx == 0 and not prop.images.filter(is_primary=True).exists()),
+                is_primary=not prop.images.filter(is_primary=True).exists(),
             )
 
     @action(

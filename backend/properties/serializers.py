@@ -1,3 +1,5 @@
+import json
+
 from django.contrib.auth import authenticate, get_user_model
 from rest_framework import serializers
 
@@ -329,6 +331,12 @@ class PropertySerializer(serializers.ModelSerializer):
     landlord_detail = UserSerializer(source="landlord", read_only=True)
     location_detail = LocationSerializer(source="location", read_only=True)
     images = PropertyImageSerializer(many=True, read_only=True)
+    uploaded_images = serializers.ListField(
+        child=serializers.ImageField(),
+        write_only=True,
+        required=False,
+    )
+    image = serializers.ImageField(write_only=True, required=False)
     match_score = serializers.FloatField(read_only=True, required=False)
     is_landlord_verified = serializers.BooleanField(read_only=True)
     can_publish_live = serializers.BooleanField(read_only=True)
@@ -364,6 +372,8 @@ class PropertySerializer(serializers.ModelSerializer):
             "status",
             "is_verified",
             "images",
+            "uploaded_images",
+            "image",
             "match_score",
             "created_at",
             "updated_at",
@@ -382,6 +392,23 @@ class PropertySerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
+
+    def to_internal_value(self, data):
+        mutable = data.copy() if hasattr(data, "copy") else dict(data)
+        if "amenities" in mutable and isinstance(mutable.get("amenities"), str):
+            raw_amenities = mutable["amenities"].strip()
+            if raw_amenities:
+                try:
+                    parsed = json.loads(raw_amenities)
+                    if isinstance(parsed, list):
+                        mutable["amenities"] = parsed
+                except ValueError:
+                    mutable["amenities"] = [
+                        item.strip() for item in raw_amenities.split(",") if item.strip()
+                    ]
+            else:
+                mutable["amenities"] = []
+        return super().to_internal_value(mutable)
 
     def get_latest_listing_payment(self, obj):
         payment = obj.listing_payments.order_by("-created_at").first()
@@ -419,6 +446,35 @@ class PropertySerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"longitude": "Longitude must be between -180 and 180."})
 
         return attrs
+
+    def create(self, validated_data):
+        uploaded_images = list(validated_data.pop("uploaded_images", []) or [])
+        single_image = validated_data.pop("image", None)
+        if single_image:
+            uploaded_images.insert(0, single_image)
+
+        request = self.context.get("request")
+        if (
+            "landlord" not in validated_data
+            and request
+            and getattr(request, "user", None)
+            and request.user.is_authenticated
+        ):
+            validated_data["landlord"] = request.user
+
+        prop = super().create(validated_data)
+
+        has_existing_primary = PropertyImage.objects.filter(
+            property=prop, is_primary=True
+        ).exists()
+        for idx, file_obj in enumerate(uploaded_images):
+            PropertyImage.objects.create(
+                property=prop,
+                image=file_obj,
+                is_primary=(idx == 0 and not has_existing_primary),
+            )
+
+        return prop
 
 
 class ShortlistItemSerializer(serializers.ModelSerializer):
