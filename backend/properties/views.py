@@ -258,7 +258,7 @@ class LandlordDashboardView(APIView):
                     "agreed_deposit": float(app.agreed_deposit or 0),
                     "status": app.get_status_display(),
                     "raw_status": app.status,
-                    "created_at": app.created_at.isoformat() if app.created_at else None,
+                    "created_at": app.created_at.isoformat() if v.created_at else None,
                 }
             )
         combined_requests.sort(key=lambda r: r.get("created_at") or "", reverse=True)
@@ -867,6 +867,19 @@ class ShortlistViewSet(viewsets.ModelViewSet):
         out = self.get_serializer(item, context={"request": request})
         return Response(out.data, status=status.HTTP_201_CREATED)
 
+    @action(detail=False, methods=["get"], url_path="compare")
+    def compare(self, request):
+        qs = self.get_queryset().filter(is_selected_for_compare=True)
+        ids_param = (request.query_params.get("ids") or "").strip()
+        if ids_param:
+            raw_ids = [x.strip() for x in ids_param.split(",") if x.strip()]
+            if raw_ids:
+                qs = self.get_queryset().filter(
+                    Q(id__in=raw_ids) | Q(property_id__in=raw_ids)
+                )
+        serializer = self.get_serializer(qs[:4], many=True, context={"request": request})
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
 
 class ViewingRequestViewSet(viewsets.ModelViewSet):
     serializer_class = ViewingRequestSerializer
@@ -1228,11 +1241,17 @@ class ApplicationMoveInStkCallbackView(APIView):
             or request.data.get("checkout_request_id")
             or ""
         ).strip()
-        result_code = stk_callback.get("ResultCode", request.data.get("ResultCode", 1))
+        raw_result_code = stk_callback.get("ResultCode", request.data.get("ResultCode", 1))
+        try:
+            result_code = int(raw_result_code)
+        except (TypeError, ValueError):
+            result_code = 1
 
-        if checkout_request_id and int(result_code) == 0:
+        if checkout_request_id and result_code == 0:
             checklist = (
-                MoveInChecklist.objects.select_related("application", "application__property", "application__applicant")
+                MoveInChecklist.objects.select_related(
+                    "application", "application__property", "application__applicant"
+                )
                 .filter(checkout_request_id=checkout_request_id)
                 .first()
                 if hasattr(MoveInChecklist, "checkout_request_id")
@@ -1301,7 +1320,11 @@ class ListingFeeStkCallbackView(APIView):
             or request.data.get("CheckoutRequestID")
             or ""
         ).strip()
-        result_code = stk_callback.get("ResultCode", request.data.get("ResultCode", 0))
+        raw_result_code = stk_callback.get("ResultCode", request.data.get("ResultCode", 1))
+        try:
+            result_code = int(raw_result_code)
+        except (TypeError, ValueError):
+            result_code = 1
 
         if not checkout_request_id:
             return Response(
@@ -1318,14 +1341,7 @@ class ListingFeeStkCallbackView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        mpesa_env = (
-            os.getenv("MPESA_ENV")
-            or os.getenv("MPESA_ENVIRONMENT")
-            or "sandbox"
-        ).strip().lower()
-        is_sandbox = mpesa_env not in ("production", "prod", "live")
-
-        if int(result_code) == 0 or is_sandbox:
+        if result_code == 0:
             receipt = ""
             items = stk_callback.get("CallbackMetadata", {}).get("Item", [])
             for item in items:
@@ -1336,10 +1352,7 @@ class ListingFeeStkCallbackView(APIView):
             payment.status = ListingPayment.Status.PAID
             if receipt:
                 payment.reference_code = receipt
-            elif is_sandbox and (
-                not payment.reference_code
-                or payment.reference_code.startswith("STK-")
-            ):
+            elif not payment.reference_code or payment.reference_code.startswith("STK-"):
                 payment.reference_code = f"SBX{uuid.uuid4().hex[:7].upper()}"
             if not payment.paid_at:
                 payment.paid_at = timezone.now()
@@ -1378,23 +1391,6 @@ class ListingFeePaymentStatusView(APIView):
                 {"detail": "Not authorized to view this payment."},
                 status=status.HTTP_403_FORBIDDEN,
             )
-
-        mpesa_env = (
-            os.getenv("MPESA_ENV")
-            or os.getenv("MPESA_ENVIRONMENT")
-            or "sandbox"
-        ).strip().lower()
-        is_sandbox = mpesa_env not in ("production", "prod", "live")
-
-        if is_sandbox and payment.status != ListingPayment.Status.PAID:
-            elapsed = (timezone.now() - payment.created_at).total_seconds() if payment.created_at else 5
-            if elapsed >= 4:
-                payment.status = ListingPayment.Status.PAID
-                if not payment.reference_code or payment.reference_code.startswith("STK-"):
-                    payment.reference_code = f"SBX{uuid.uuid4().hex[:7].upper()}"
-                if not payment.paid_at:
-                    payment.paid_at = timezone.now()
-                payment.save(update_fields=["status", "reference_code", "paid_at", "updated_at"])
 
         return Response(
             {
