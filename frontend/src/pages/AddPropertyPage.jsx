@@ -310,8 +310,7 @@ export default function AddPropertyPage() {
         fd.append("earb_certificate_doc", kycForm.earb_certificate_doc);
       }
 
-      const method = verification?.id ? "put" : "post";
-      const res = await apiClient[method]("/verification/", fd, {
+      const res = await apiClient.post("/verification/", fd, {
         headers: { "Content-Type": "multipart/form-data" },
       });
       setVerification(res.data);
