@@ -1,7 +1,8 @@
 import { useState } from "react";
 import axios from "axios";
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+const RAW_API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+const API_BASE_URL = RAW_API_URL.replace(/\/+$/, "").replace(/\/api$/, "");
 
 export default function NyumbaLinkChatbox({ portal = "house_hunter" }) {
   const [isOpen, setIsOpen] = useState(false);
