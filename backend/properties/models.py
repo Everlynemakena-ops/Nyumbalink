@@ -422,6 +422,7 @@ class ViewingRequest(models.Model):
         VIRTUAL = "virtual", "Virtual Video Tour"
 
     class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
         REQUESTED = "requested", "Requested"
         CONFIRMED = "confirmed", "Confirmed"
         RESCHEDULED = "rescheduled", "Rescheduled"
@@ -463,7 +464,7 @@ class ViewingRequest(models.Model):
         constraints = [
             models.UniqueConstraint(
                 fields=["property", "preferred_date", "preferred_time_slot"],
-                condition=models.Q(status__in=["requested", "confirmed"]),
+                condition=models.Q(status__in=["pending", "requested", "confirmed"]),
                 name="unique_active_viewing_slot",
             )
         ]
@@ -481,6 +482,7 @@ class ViewingRequest(models.Model):
 
 class RentalApplication(models.Model):
     class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
         SUBMITTED = "submitted", "Submitted"
         UNDER_REVIEW = "under_review", "Under Review"
         APPROVED = "approved", "Approved"
