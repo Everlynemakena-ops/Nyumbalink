@@ -61,6 +61,9 @@ export default function AddPropertyPage() {
   const [error, setError] = useState("");
   const [feedback, setFeedback] = useState("");
 
+  const [propertyImages, setPropertyImages] = useState([]);
+  const [imagePreviews, setImagePreviews] = useState([]);
+
   const [verification, setVerification] = useState(null);
   const [isVerifiedUser, setIsVerifiedUser] = useState(
     Boolean(user?.is_verified || user?.verification_status === "approved")
@@ -194,9 +197,51 @@ export default function AddPropertyPage() {
     }
   }, [isAuthenticated, isLandlord, loadLocations, loadVerificationStatus]);
 
+  useEffect(() => {
+    return () => {
+      imagePreviews.forEach((item) => URL.revokeObjectURL(item.url));
+    };
+  }, [imagePreviews]);
+
   const handleChange = (e) => {
     const { name, value } = e.target;
     setForm((prev) => ({ ...prev, [name]: value }));
+  };
+
+  const handlePropertyImagesChange = (e) => {
+    const selectedFiles = Array.from(e.target.files || []).filter((file) =>
+      file.type.startsWith("image/")
+    );
+    if (selectedFiles.length === 0) return;
+
+    const newPreviews = selectedFiles.map((file, idx) => ({
+      id: `${file.name}-${file.size}-${Date.now()}-${idx}`,
+      url: URL.createObjectURL(file),
+      name: file.name,
+    }));
+
+    setPropertyImages((prev) => [...prev, ...selectedFiles]);
+    setImagePreviews((prev) => [...prev, ...newPreviews]);
+    e.target.value = "";
+  };
+
+  const handleRemovePropertyImage = (indexToRemove) => {
+    setPropertyImages((prev) =>
+      prev.filter((_, idx) => idx !== indexToRemove)
+    );
+    setImagePreviews((prev) => {
+      const target = prev[indexToRemove];
+      if (target?.url) {
+        URL.revokeObjectURL(target.url);
+      }
+      return prev.filter((_, idx) => idx !== indexToRemove);
+    });
+  };
+
+  const clearPropertyImages = () => {
+    imagePreviews.forEach((item) => URL.revokeObjectURL(item.url));
+    setPropertyImages([]);
+    setImagePreviews([]);
   };
 
   const handleLocationPick = useCallback((lat, lng) => {
@@ -294,29 +339,42 @@ export default function AddPropertyPage() {
     }
 
     const trimmedNotes = form.address_notes.trim().slice(0, 255);
+    const latNum = toNullableNumber(form.latitude);
+    const lngNum = toNullableNumber(form.longitude);
+    const depositNum =
+      form.deposit_amount === "" ? 0 : Number(form.deposit_amount);
 
     setSubmitting(true);
     try {
-      const payload = {
-        location: Number(form.location),
-        title: form.title.trim(),
-        description: form.description.trim(),
-        property_type: form.property_type,
-        bedrooms: Number(form.bedrooms) || 0,
-        bathrooms: Number(form.bathrooms) || 0,
-        monthly_rent: Number(form.monthly_rent),
-        deposit_amount:
-          form.deposit_amount === "" ? 0 : Number(form.deposit_amount),
-        amenities: form.amenities,
-        address_notes: trimmedNotes,
-        latitude: toNullableNumber(form.latitude),
-        longitude: toNullableNumber(form.longitude),
-        status: form.status,
-      };
+      const fd = new FormData();
+      fd.append("location", String(Number(form.location)));
+      fd.append("title", form.title.trim());
+      fd.append("description", form.description.trim());
+      fd.append("property_type", form.property_type);
+      fd.append("bedrooms", String(Number(form.bedrooms) || 0));
+      fd.append("bathrooms", String(Number(form.bathrooms) || 0));
+      fd.append("monthly_rent", String(Number(form.monthly_rent)));
+      fd.append("deposit_amount", String(depositNum));
+      fd.append("amenities", JSON.stringify(form.amenities));
+      fd.append("address_notes", trimmedNotes);
+      if (latNum !== null) {
+        fd.append("latitude", String(latNum));
+      }
+      if (lngNum !== null) {
+        fd.append("longitude", String(lngNum));
+      }
+      fd.append("status", form.status);
 
-      const res = await apiClient.post("/properties/", payload);
+      propertyImages.forEach((file) => {
+        fd.append("uploaded_images", file);
+      });
+
+      const res = await apiClient.post("/properties/", fd, {
+        headers: { "Content-Type": "multipart/form-data" },
+      });
       const savedProp = res.data;
       setCreatedProperty(savedProp);
+      clearPropertyImages();
 
       if (savedProp.status === "available" && savedProp.listing_fee_paid) {
         navigate("/landlord/dashboard");
@@ -617,6 +675,56 @@ export default function AddPropertyPage() {
         border: 1px solid var(--border-input);
         border-radius: 0.9rem;
         padding: 1rem 1.15rem;
+      }
+      .nyumba-photo-preview-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+        gap: 0.75rem;
+        margin-top: 0.75rem;
+      }
+      .nyumba-photo-thumb-card {
+        position: relative;
+        border-radius: 0.75rem;
+        overflow: hidden;
+        border: 1px solid var(--border-input);
+        background-color: var(--surface-subtle);
+        aspect-ratio: 4 / 3;
+      }
+      .nyumba-photo-thumb-card img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: block;
+      }
+      .nyumba-photo-remove-btn,
+      .nyumba-photo-remove-btn:hover,
+      .nyumba-photo-remove-btn:focus {
+        position: absolute;
+        top: 0.35rem;
+        right: 0.35rem;
+        width: 24px;
+        height: 24px;
+        border-radius: 50%;
+        border: none;
+        background-color: rgba(15, 23, 42, 0.85) !important;
+        color: #ffffff !important;
+        font-size: 0.85rem;
+        line-height: 1;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+      }
+      .nyumba-photo-primary-tag {
+        position: absolute;
+        bottom: 0.35rem;
+        left: 0.35rem;
+        font-size: 0.68rem;
+        font-weight: 700;
+        padding: 0.14rem 0.45rem;
+        border-radius: 999px;
+        background-color: rgba(136, 45, 82, 0.92);
+        color: #ffffff !important;
       }
     `}</style>
   );
@@ -1142,6 +1250,56 @@ export default function AddPropertyPage() {
                     value={form.deposit_amount}
                     onChange={handleChange}
                   />
+                </div>
+
+                <div className="col-12">
+                  <label
+                    htmlFor="property_images"
+                    className="form-label small fw-bold"
+                  >
+                    Property Pictures (Select one or more photos)
+                  </label>
+                  <input
+                    id="property_images"
+                    name="uploaded_images"
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    className="form-control nyumba-input"
+                    onChange={handlePropertyImagesChange}
+                  />
+                  <small className="d-block nyumba-subcopy mt-1">
+                    {propertyImages.length > 0
+                      ? `${propertyImages.length} photo(s) selected. The first image will be used as the primary listing photo.`
+                      : "Add clear photos of the living room, bedrooms, kitchen, or exterior."}
+                  </small>
+
+                  {imagePreviews.length > 0 && (
+                    <div className="nyumba-photo-preview-grid">
+                      {imagePreviews.map((item, idx) => (
+                        <div
+                          key={item.id}
+                          className="nyumba-photo-thumb-card"
+                          title={item.name}
+                        >
+                          <img src={item.url} alt={item.name} />
+                          {idx === 0 && (
+                            <span className="nyumba-photo-primary-tag">
+                              Primary
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            className="nyumba-photo-remove-btn"
+                            aria-label={`Remove ${item.name}`}
+                            onClick={() => handleRemovePropertyImage(idx)}
+                          >
+                            &times;
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 <div className="col-12">
