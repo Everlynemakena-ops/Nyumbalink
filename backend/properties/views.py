@@ -863,22 +863,9 @@ class ShortlistViewSet(viewsets.ModelViewSet):
             if existing:
                 out = self.get_serializer(existing, context={"request": request})
                 return Response(out.data, status=status.HTTP_200_OK)
-            return Response(
-                {"detail": "This property is already in your shortlist."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
+            raise
         out = self.get_serializer(item, context={"request": request})
         return Response(out.data, status=status.HTTP_201_CREATED)
-
-    def perform_create(self, serializer):
-        serializer.save(user=self.request.user)
-
-    @action(detail=False, methods=["get"], url_path="compare")
-    def compare(self, request):
-        qs = self.get_queryset().filter(is_selected_for_compare=True)
-        serializer = self.get_serializer(qs, many=True, context={"request": request})
-        return Response(serializer.data, status=status.HTTP_200_OK)
 
 
 class ViewingRequestViewSet(viewsets.ModelViewSet):
@@ -932,7 +919,7 @@ class ViewingRequestViewSet(viewsets.ModelViewSet):
 
         Notification.objects.create(
             recipient=viewing.property.landlord,
-            notification_type=Notification.NotificationType.VIEWING_REQUESTED,
+            notification_type=Notification.NotificationType.GENERAL,
             title="New Property Viewing Request",
             message=(
                 f"{request.user.get_full_name() or request.user.username} "
@@ -947,7 +934,7 @@ class ViewingRequestViewSet(viewsets.ModelViewSet):
         viewing = serializer.save(house_hunter=self.request.user)
         Notification.objects.create(
             recipient=viewing.property.landlord,
-            notification_type=Notification.NotificationType.VIEWING_REQUESTED,
+            notification_type=Notification.NotificationType.GENERAL,
             title="New Property Viewing Request",
             message=(
                 f"{self.request.user.get_full_name() or self.request.user.username} "
@@ -1035,7 +1022,7 @@ class RentalApplicationViewSet(viewsets.ModelViewSet):
 
         Notification.objects.create(
             recipient=prop.landlord,
-            notification_type=Notification.NotificationType.APPLICATION_SUBMITTED,
+            notification_type=Notification.NotificationType.GENERAL,
             title="New Rental Application",
             message=(
                 f"{request.user.get_full_name() or request.user.username} "
@@ -1056,7 +1043,7 @@ class RentalApplicationViewSet(viewsets.ModelViewSet):
         )
         Notification.objects.create(
             recipient=prop.landlord,
-            notification_type=Notification.NotificationType.APPLICATION_SUBMITTED,
+            notification_type=Notification.NotificationType.GENERAL,
             title="New Rental Application",
             message=(
                 f"{self.request.user.get_full_name() or self.request.user.username} "
