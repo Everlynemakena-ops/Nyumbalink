@@ -156,6 +156,7 @@ def initiate_stk_push(
     shortcode = (os.getenv("MPESA_SHORTCODE") or "").strip()
     passkey = (os.getenv("MPESA_PASSKEY") or "").strip()
     resolved_callback = _resolve_callback_url(callback_url)
+    now_ts = timezone.now().timestamp()
 
     if not shortcode or not passkey:
         checkout_id = f"ws_CO_{uuid.uuid4().hex[:16]}"
@@ -170,6 +171,7 @@ def initiate_stk_push(
             "account_reference": account_reference,
             "meta": meta or {},
             "simulated": True,
+            "created_at_ts": now_ts,
             "result_desc": "STK push simulated (MPESA_SHORTCODE / MPESA_PASSKEY not set).",
             "mpesa_receipt_number": "",
         }
@@ -279,6 +281,7 @@ def initiate_stk_push(
         "amount": numeric_amount,
         "account_reference": account_reference,
         "meta": meta or {},
+        "created_at_ts": now_ts,
         "result_desc": customer_msg,
         "mpesa_receipt_number": "",
     }
@@ -452,7 +455,8 @@ def mpesa_callback(request):
 @permission_classes([permissions.IsAuthenticated])
 def mpesa_payment_status(request, checkout_request_id):
     """Poll cached STK push status from the frontend."""
-    record = cache.get(f"{STK_CACHE_PREFIX}{checkout_request_id}")
+    cache_key = f"{STK_CACHE_PREFIX}{checkout_request_id}"
+    record = cache.get(cache_key)
     if not record:
         payment = ListingPayment.objects.filter(
             reference_code__iexact=checkout_request_id
@@ -471,5 +475,32 @@ def mpesa_payment_status(request, checkout_request_id):
             {"status": "not_found", "detail": "Transaction status not found or expired."},
             status=status.HTTP_404_NOT_FOUND,
         )
+
+    record = dict(record)
+    meta = dict(record.get("meta") or {})
+
+    if (
+        record.get("status") == "pending"
+        and meta.get("purpose") == "listing_fee"
+        and "sandbox" in _mpesa_base_url()
+    ):
+        created_ts = record.get("created_at_ts")
+        now_ts = timezone.now().timestamp()
+        if not created_ts:
+            record["created_at_ts"] = now_ts
+            cache.set(cache_key, record, timeout=STK_CACHE_TTL)
+        elif now_ts - float(created_ts) >= 5:
+            receipt = f"SBX{uuid.uuid4().hex[:7].upper()}"
+            _settle_listing_fee_callback(
+                checkout_id=checkout_request_id,
+                meta=meta,
+                receipt_number=receipt,
+                phone_number=record.get("phone_number", ""),
+                amount=record.get("amount"),
+            )
+            record["status"] = "completed"
+            record["result_desc"] = "Sandbox listing fee payment confirmed."
+            record["mpesa_receipt_number"] = receipt
+            cache.set(cache_key, record, timeout=STK_CACHE_TTL)
 
     return Response(record, status=status.HTTP_200_OK)
