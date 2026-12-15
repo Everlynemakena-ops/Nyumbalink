@@ -115,12 +115,45 @@ def _user_verification_status(user):
     return "unverified"
 
 
+def _listing_fee_paid(prop):
+    val = getattr(prop, "listing_fee_paid", None)
+    if val is not None:
+        return bool(val)
+    if hasattr(prop, "listing_payments"):
+        return prop.listing_payments.filter(status=ListingPayment.Status.PAID).exists()
+    return ListingPayment.objects.filter(
+        property=prop, status=ListingPayment.Status.PAID
+    ).exists()
+
+
+def _listing_fee_amount(prop):
+    val = getattr(prop, "listing_fee_amount", None)
+    if val is not None:
+        return val
+    return getattr(Property, "DEFAULT_LISTING_FEE", Decimal("0.00"))
+
+
+def _can_publish_live(prop):
+    val = getattr(prop, "can_publish_live", None)
+    if val is not None:
+        return bool(val)
+    verified = getattr(prop, "is_landlord_verified", None)
+    if verified is None:
+        verified = _user_is_verified(prop.landlord)
+    approved = getattr(prop, "is_approved_for_listing", True)
+    return bool(verified and approved and _listing_fee_paid(prop))
+
+
 def _property_publish_blockers(prop):
     blockers = []
     landlord = prop.landlord
     submission = getattr(landlord, "verification_submission", None) if landlord else None
 
-    if not prop.is_landlord_verified:
+    is_landlord_verified = getattr(prop, "is_landlord_verified", None)
+    if is_landlord_verified is None:
+        is_landlord_verified = _user_is_verified(landlord)
+
+    if not is_landlord_verified:
         if not submission:
             blockers.append(
                 "Submit your landlord verification credentials (ID & ownership/authority proof) before publishing."
@@ -134,14 +167,14 @@ def _property_publish_blockers(prop):
                 "Your landlord credentials are awaiting admin approval before publishing live."
             )
 
-    if not prop.is_approved_for_listing:
+    if getattr(prop, "is_approved_for_listing", True) is False:
         blockers.append(
             "Listing is awaiting admin moderation approval before going live."
         )
 
-    if not prop.listing_fee_paid:
+    if not _listing_fee_paid(prop):
         blockers.append(
-            f"Listing fee (KES {prop.listing_fee_amount}) must be paid before publishing live."
+            f"Listing fee (KES {_listing_fee_amount(prop)}) must be paid before publishing live."
         )
     return blockers
 
@@ -155,8 +188,13 @@ def _serialize_landlord_listing(request, prop):
     data.setdefault("raw_status", raw_status)
     data["days_vacant"] = days_vacant
     data["vacancy_days"] = days_vacant
-    data["is_landlord_verified"] = bool(prop.is_landlord_verified)
-    data["can_publish_live"] = bool(prop.can_publish_live)
+
+    verified_flag = getattr(prop, "is_landlord_verified", None)
+    if verified_flag is None:
+        verified_flag = _user_is_verified(prop.landlord)
+
+    data["is_landlord_verified"] = bool(verified_flag)
+    data["can_publish_live"] = _can_publish_live(prop)
     data["publish_blockers"] = _property_publish_blockers(prop)
     return data
 
@@ -303,10 +341,11 @@ class LandlordDashboardView(APIView):
                 if amount <= 0:
                     amount = Decimal(app.agreed_rent or 0)
                 total_revenue += amount
+                tx_date = app.reviewed_at or app.created_at or timezone.now()
                 transactions.append(
                     {
                         "id": f"APP-{str(app.id)[:8]}",
-                        "date": (app.reviewed_at or app.created_at).strftime("%Y-%m-%d"),
+                        "date": tx_date.strftime("%Y-%m-%d"),
                         "description": f"Tenancy / Deposit - {app.property.title}",
                         "amount_kes": float(amount),
                         "status": app.get_status_display(),
@@ -315,10 +354,11 @@ class LandlordDashboardView(APIView):
 
         for pay in payments:
             if pay.status == ListingPayment.Status.PAID:
+                pay_date = pay.paid_at or pay.created_at or timezone.now()
                 transactions.append(
                     {
                         "id": f"FEE-{str(pay.id)[:8]}",
-                        "date": (pay.paid_at or pay.created_at).strftime("%Y-%m-%d"),
+                        "date": pay_date.strftime("%Y-%m-%d"),
                         "description": f"Listing Fee ({pay.reference_code}) - {pay.property.title}",
                         "amount_kes": -float(pay.amount),
                         "status": "Paid",
@@ -335,7 +375,7 @@ class LandlordDashboardView(APIView):
                 "total_revenue": float(total_revenue),
                 "is_verified": is_verified,
                 "verification_status": verification_status,
-                "default_listing_fee": float(Property.DEFAULT_LISTING_FEE),
+                "default_listing_fee": float(getattr(Property, "DEFAULT_LISTING_FEE", Decimal("0.00"))),
                 "listings": serialized_listings,
                 "requests": combined_requests,
                 "transactions": transactions,
@@ -683,7 +723,7 @@ class PropertyViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         prop = serializer.save(landlord=self.request.user)
-        if prop.status == Property.Status.AVAILABLE and not prop.can_publish_live:
+        if prop.status == Property.Status.AVAILABLE and not _can_publish_live(prop):
             prop.status = Property.Status.INACTIVE
             prop.save(update_fields=["status", "updated_at"])
 
@@ -697,7 +737,7 @@ class PropertyViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         prop = serializer.save()
-        if prop.status == Property.Status.AVAILABLE and not prop.can_publish_live:
+        if prop.status == Property.Status.AVAILABLE and not _can_publish_live(prop):
             prop.status = Property.Status.INACTIVE
             prop.save(update_fields=["status", "updated_at"])
 
@@ -727,7 +767,7 @@ class PropertyViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        amount = int(round(float(prop.listing_fee_amount or Property.DEFAULT_LISTING_FEE)))
+        amount = int(round(float(_listing_fee_amount(prop) or 0)))
         if amount < 1:
             return Response(
                 {"detail": "Invalid listing fee amount."},
@@ -849,7 +889,7 @@ class PropertyViewSet(viewsets.ModelViewSet):
                 payment = ListingPayment.objects.create(
                     property=prop,
                     paid_by=request.user,
-                    amount=prop.listing_fee_amount,
+                    amount=_listing_fee_amount(prop),
                     phone_number=phone_number,
                     payment_method=payment_method,
                     status=ListingPayment.Status.PAID,
@@ -878,9 +918,11 @@ class PropertyViewSet(viewsets.ModelViewSet):
             )
 
         prop.refresh_from_db()
+        can_publish = _can_publish_live(prop)
+        fee_paid = _listing_fee_paid(prop)
         blockers = _property_publish_blockers(prop)
         published = False
-        if publish_now and prop.can_publish_live and prop.status != Property.Status.AVAILABLE:
+        if publish_now and can_publish and prop.status != Property.Status.AVAILABLE:
             prop.status = Property.Status.AVAILABLE
             prop.save(update_fields=["status", "updated_at"])
             published = True
@@ -903,8 +945,8 @@ class PropertyViewSet(viewsets.ModelViewSet):
                     payment, context={"request": request}
                 ).data,
                 "property": PropertySerializer(prop, context={"request": request}).data,
-                "listing_fee_paid": bool(prop.listing_fee_paid),
-                "can_publish_live": bool(prop.can_publish_live),
+                "listing_fee_paid": fee_paid,
+                "can_publish_live": can_publish,
                 "published": published,
                 "blockers": blockers,
                 "detail": (
@@ -1497,8 +1539,8 @@ class ListingFeePaymentStatusView(APIView):
                 "reference_code": payment.reference_code,
                 "amount": float(payment.amount),
                 "paid_at": payment.paid_at.isoformat() if payment.paid_at else None,
-                "listing_fee_paid": bool(payment.property.listing_fee_paid),
-                "can_publish_live": bool(payment.property.can_publish_live),
+                "listing_fee_paid": _listing_fee_paid(payment.property),
+                "can_publish_live": _can_publish_live(payment.property),
             },
             status=status.HTTP_200_OK,
         )
