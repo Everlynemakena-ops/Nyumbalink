@@ -93,10 +93,15 @@ class IsOwnerOrAdmin(permissions.BasePermission):
 def _user_is_verified(user):
     if not user or not user.is_authenticated:
         return False
-    if user.is_staff or getattr(user, "role", None) == User.Role.ADMIN or bool(user.is_verified):
+    if user.is_staff or getattr(user, "role", None) == User.Role.ADMIN:
         return True
     submission = VerificationSubmission.objects.filter(user=user).first()
-    return bool(submission and submission.status == VerificationSubmission.Status.APPROVED)
+    return bool(
+        submission
+        and submission.status == VerificationSubmission.Status.APPROVED
+        and submission.national_id_number
+        and submission.id_document
+    )
 
 
 def _user_verification_status(user):
@@ -112,8 +117,28 @@ def _user_verification_status(user):
 
 def _property_publish_blockers(prop):
     blockers = []
+    landlord = prop.landlord
+    submission = getattr(landlord, "verification_submission", None) if landlord else None
+
     if not prop.is_landlord_verified:
-        blockers.append("Landlord verification must be approved before publishing live.")
+        if not submission:
+            blockers.append(
+                "Submit your landlord verification credentials (ID & ownership/authority proof) before publishing."
+            )
+        elif submission.status == VerificationSubmission.Status.REJECTED:
+            blockers.append(
+                "Your verification credentials were rejected. Update and resubmit them for admin approval."
+            )
+        else:
+            blockers.append(
+                "Your landlord credentials are awaiting admin approval before publishing live."
+            )
+
+    if not prop.is_approved_for_listing:
+        blockers.append(
+            "Listing is awaiting admin moderation approval before going live."
+        )
+
     if not prop.listing_fee_paid:
         blockers.append(
             f"Listing fee (KES {prop.listing_fee_amount}) must be paid before publishing live."
@@ -132,6 +157,7 @@ def _serialize_landlord_listing(request, prop):
     data["vacancy_days"] = days_vacant
     data["is_landlord_verified"] = bool(prop.is_landlord_verified)
     data["can_publish_live"] = bool(prop.can_publish_live)
+    data["publish_blockers"] = _property_publish_blockers(prop)
     return data
 
 
@@ -258,7 +284,7 @@ class LandlordDashboardView(APIView):
                     "agreed_deposit": float(app.agreed_deposit or 0),
                     "status": app.get_status_display(),
                     "raw_status": app.status,
-                    "created_at": app.created_at.isoformat() if v.created_at else None,
+                    "created_at": app.created_at.isoformat() if app.created_at else None,
                 }
             )
         combined_requests.sort(key=lambda r: r.get("created_at") or "", reverse=True)
@@ -657,6 +683,10 @@ class PropertyViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         prop = serializer.save(landlord=self.request.user)
+        if prop.status == Property.Status.AVAILABLE and not prop.can_publish_live:
+            prop.status = Property.Status.INACTIVE
+            prop.save(update_fields=["status", "updated_at"])
+
         extra_files = self.request.FILES.getlist("images")
         for file_obj in extra_files:
             PropertyImage.objects.create(
@@ -664,6 +694,12 @@ class PropertyViewSet(viewsets.ModelViewSet):
                 image=file_obj,
                 is_primary=not prop.images.filter(is_primary=True).exists(),
             )
+
+    def perform_update(self, serializer):
+        prop = serializer.save()
+        if prop.status == Property.Status.AVAILABLE and not prop.can_publish_live:
+            prop.status = Property.Status.INACTIVE
+            prop.save(update_fields=["status", "updated_at"])
 
     @action(
         detail=False, methods=["get"], permission_classes=[permissions.IsAuthenticated]
@@ -780,30 +816,76 @@ class PropertyViewSet(viewsets.ModelViewSet):
             request.data.get("reference_code")
             or request.data.get("mpesa_receipt_number")
             or f"SAMPLE-{timezone.now().strftime('%Y%m%d%H%M%S')}"
-        ).strip()
+        ).strip().upper()
         checkout_req_id = (request.data.get("checkout_request_id") or "").strip() or None
+        phone_number = (request.data.get("phone_number") or "").strip()
+        payment_method = str(
+            request.data.get("payment_method") or ListingPayment.PaymentMethod.MPESA
+        ).strip()
+
+        raw_publish_now = request.data.get("publish_now", False)
+        if isinstance(raw_publish_now, str):
+            publish_now = raw_publish_now.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            publish_now = bool(raw_publish_now)
 
         payment = (
             ListingPayment.objects.filter(property=prop).order_by("-created_at").first()
         )
-        if not payment:
-            payment = ListingPayment.objects.create(
-                property=prop,
-                paid_by=request.user,
-                amount=prop.listing_fee_amount,
-                status=ListingPayment.Status.PAID,
-                reference_code=ref_code,
-                checkout_request_id=checkout_req_id,
-                paid_at=timezone.now(),
+
+        duplicate_ref = ListingPayment.objects.filter(reference_code=ref_code)
+        if payment:
+            duplicate_ref = duplicate_ref.exclude(pk=payment.pk)
+        if duplicate_ref.exists():
+            return Response(
+                {
+                    "detail": f"Payment reference '{ref_code}' has already been used. Enter a unique transaction code."
+                },
+                status=status.HTTP_400_BAD_REQUEST,
             )
-        else:
-            payment.status = ListingPayment.Status.PAID
-            payment.reference_code = payment.reference_code or ref_code
-            if checkout_req_id:
-                payment.checkout_request_id = checkout_req_id
-            if not payment.paid_at:
-                payment.paid_at = timezone.now()
-            payment.save()
+
+        try:
+            if not payment:
+                payment = ListingPayment.objects.create(
+                    property=prop,
+                    paid_by=request.user,
+                    amount=prop.listing_fee_amount,
+                    phone_number=phone_number,
+                    payment_method=payment_method,
+                    status=ListingPayment.Status.PAID,
+                    reference_code=ref_code,
+                    checkout_request_id=checkout_req_id,
+                    paid_at=timezone.now(),
+                )
+            else:
+                payment.status = ListingPayment.Status.PAID
+                payment.reference_code = ref_code or payment.reference_code
+                if phone_number:
+                    payment.phone_number = phone_number
+                if payment_method:
+                    payment.payment_method = payment_method
+                if checkout_req_id:
+                    payment.checkout_request_id = checkout_req_id
+                if not payment.paid_at:
+                    payment.paid_at = timezone.now()
+                payment.save()
+        except IntegrityError:
+            return Response(
+                {
+                    "detail": "Could not record payment due to a duplicate reference or checkout ID."
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        prop.refresh_from_db()
+        blockers = _property_publish_blockers(prop)
+        published = False
+        if publish_now and prop.can_publish_live and prop.status != Property.Status.AVAILABLE:
+            prop.status = Property.Status.AVAILABLE
+            prop.save(update_fields=["status", "updated_at"])
+            published = True
+        elif prop.status == Property.Status.AVAILABLE:
+            published = True
 
         Notification.objects.create(
             recipient=request.user,
@@ -815,7 +897,6 @@ class PropertyViewSet(viewsets.ModelViewSet):
             ),
         )
 
-        prop.refresh_from_db()
         return Response(
             {
                 "payment": ListingPaymentSerializer(
@@ -824,6 +905,17 @@ class PropertyViewSet(viewsets.ModelViewSet):
                 "property": PropertySerializer(prop, context={"request": request}).data,
                 "listing_fee_paid": bool(prop.listing_fee_paid),
                 "can_publish_live": bool(prop.can_publish_live),
+                "published": published,
+                "blockers": blockers,
+                "detail": (
+                    "Listing fee paid and property is now live for house hunters."
+                    if published
+                    else (
+                        f"Listing fee paid. {' '.join(blockers)}"
+                        if blockers
+                        else "Listing fee payment recorded."
+                    )
+                ),
             },
             status=status.HTTP_200_OK,
         )
@@ -899,13 +991,19 @@ class ViewingRequestViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         prop = serializer.validated_data["property"]
 
+        active_statuses = [
+            ViewingRequest.Status.CONFIRMED,
+            ViewingRequest.Status.RESCHEDULED,
+        ]
+        if hasattr(ViewingRequest.Status, "REQUESTED"):
+            active_statuses.append(ViewingRequest.Status.REQUESTED)
+        elif hasattr(ViewingRequest.Status, "PENDING"):
+            active_statuses.append(ViewingRequest.Status.PENDING)
+
         active_viewing = ViewingRequest.objects.filter(
             house_hunter=request.user,
             property=prop,
-            status__in=[
-                ViewingRequest.Status.PENDING,
-                ViewingRequest.Status.CONFIRMED,
-            ],
+            status__in=active_statuses,
         ).first()
         if active_viewing:
             return Response(
@@ -1359,7 +1457,7 @@ class ListingFeeStkCallbackView(APIView):
             payment.save()
         else:
             payment.status = ListingPayment.Status.FAILED
-            payment.save(update_fields=["status", "updated_at"])
+            payment.save(update_fields=["status"])
 
         return Response(
             {"ResultCode": 0, "ResultDesc": "Accepted"},
